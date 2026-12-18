@@ -64,12 +64,24 @@ RollingOccupancyMap::RollingOccupancyMap(const AllParameters& params, std::share
 
 RollingOccupancyMap::~RollingOccupancyMap()
 {
-    // AsyncChunkManager destructor handles thread shutdown.
-    // Dirty chunks should be flushed by updateRolling / graceful shutdown
-    // before reaching this point. Log a warning if there are still active chunks.
-    if (!active_chunks_.empty()) {
-        logger_->log_warn("[RollingBonxai]: RollingOccupancyMap destroyed with " 
-            + std::to_string(active_chunks_.size()) + " active chunks remaining");
+    // Write every dirty resident chunk and wait for the queue to drain, otherwise up to a whole window
+    // of mapping (and any save still queued, the workers stop at once) is lost at shutdown.
+    if (params_.asyncio.enable_io) {
+        std::vector<ChunkCoord> dirty;
+        active_chunks_.forEachChunk([&](const ChunkCoord& coord, const ManagedChunk& chunk) {
+            if (chunk.isMapValid() && chunk.isDirty()) { dirty.push_back(coord); }
+        });
+        for (const auto& coord : dirty) {
+            ManagedChunk* managed = active_chunks_.find(coord);
+            if (auto map_uptr = managed->transferMapOwnership()) {
+                [[maybe_unused]] auto f = asyncio_manager_->saveAsync(coord, std::move(map_uptr->getGrid()));
+            }
+        }
+        if (!asyncio_manager_->waitForPendingSaves()) {
+            logger_->log_error("[RollingBonxai]: shutdown: saves did not finish in time, some chunks are lost");
+        } else if (!dirty.empty()) {
+            logger_->log_info("[RollingBonxai]: shutdown: saved " + std::to_string(dirty.size()) + " dirty chunks");
+        }
     }
 }
 
