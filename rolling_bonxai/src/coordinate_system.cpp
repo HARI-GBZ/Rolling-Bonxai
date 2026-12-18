@@ -1,3 +1,4 @@
+#include <cmath>
 #include "rolling_bonxai/coordinate_system.hpp"
 
 
@@ -125,13 +126,9 @@ double ChunkCoordinateSystem::getChunkSize() const {
 }
 
 bool ChunkCoordinateSystem::isPositionInChunk(const Vector3D& position, const ChunkCoord& chunk_coord) const {
-    // convert the position to chunk and see if it matches
-    const double cx = chunk_coord.x * chunk_size_;
-    const double cy = chunk_coord.y * chunk_size_;
-    const double cz = chunk_coord.z * chunk_size_;
-    return (position.x() >= cx - chunk_size_half_) && (position.x() < cx + chunk_size_half_)
-        && (position.y() >= cy - chunk_size_half_) && (position.y() < cy + chunk_size_half_)
-        && (position.z() >= cz - chunk_size_half_) && (position.z() < cz + chunk_size_half_);
+    // Same rule as positionToChunkCoordinate(), so a position is always in the chunk it maps to,
+    // also on a face where comparing against c * s +- s/2 could round the other way.
+    return positionToChunkCoordinate(position.x(), position.y(), position.z()) == chunk_coord;
 }
 
 double ChunkCoordinateSystem::distanceToBoundary(const Vector3D& position, 
@@ -271,7 +268,8 @@ std::vector<ChunkCoord> ChunkCoordinateSystem::getAllNeighbours(const ChunkCoord
 }
 
 int32_t ChunkCoordinateSystem::roundToInt(double val) {
-    return static_cast<int32_t>(val + (val >= 0 ? 0.5 : -0.5));
+    // Ties go up, so chunk c is the half-open [c - s/2, c + s/2) of isPositionInChunk() on every face.
+    return static_cast<int32_t>(std::floor(val + 0.5));
 }
 
 } //namespace RollingBonxai
