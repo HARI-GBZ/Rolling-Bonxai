@@ -403,14 +403,14 @@ public:
     /**
      * @brief Round floating-point value to nearest integer
      * 
-     * Implements round-half-away-from-zero for symmetric behavior:
+     * Rounds ties up (floor(val + 0.5)), matching the half-open chunk bounds:
      * - 0.5 → 1
-     * - -0.5 → -1
+     * - -0.5 → 0
      * 
      * @param val Value to round
      * @return Nearest integer
      * 
-     * @note This differs from std::round which uses round-half-to-even
+     * @note This differs from std::round, which rounds ties away from zero
      * @note Used internally by positionToChunkCoordinate for symmetry
      * @complexity O(1), ~1ns
      */
