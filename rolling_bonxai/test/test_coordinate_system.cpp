@@ -47,7 +47,7 @@ TEST(ChunkCoordinateSystem, BoundaryBehavior) {
     
     // Position on negative boundary
     auto chunk4 = cs.positionToChunkCoordinate(-5.0, 0.0, 0.0);
-    EXPECT_EQ(chunk4.x, -1);  // round(-0.5) = -1
+    EXPECT_EQ(chunk4.x, 0);  // half-open: -5 is the lower face of chunk 0 (see IsPositionInChunk)
 }
 
 TEST(ChunkCoordinateSystem, IsPositionInChunk) {
@@ -200,7 +200,7 @@ TEST(ChunkCoordinateSystem, RoundToInt) {
     EXPECT_EQ(ChunkCoordinateSystem::roundToInt(0.5), 1);  // Round half up
     EXPECT_EQ(ChunkCoordinateSystem::roundToInt(0.6), 1);
     EXPECT_EQ(ChunkCoordinateSystem::roundToInt(-0.4), 0);
-    EXPECT_EQ(ChunkCoordinateSystem::roundToInt(-0.5), -1);  // Round half away from zero
+    EXPECT_EQ(ChunkCoordinateSystem::roundToInt(-0.5), 0);  // Ties go up: chunks are half-open
     EXPECT_EQ(ChunkCoordinateSystem::roundToInt(-0.6), -1);
 }
 
