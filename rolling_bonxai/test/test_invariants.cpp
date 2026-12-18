@@ -505,3 +505,30 @@ TEST(CoordinateInvariants, VoxelBoundsMatchOwnershipRule) {
     }
   std::cout << "[ info ] " << checked << " voxel/chunk pairs checked" << std::endl;
 }
+
+// ---------------------------------------------------------------------------------------------
+// I12: a configuration that cannot cover the sensor range is reported, not silently run.
+// ---------------------------------------------------------------------------------------------
+namespace {
+struct WarnLogger : Logger {
+  std::vector<std::string> warns;
+  void log_debug(const std::string&) override {}
+  void log_info(const std::string&) override {}
+  void log_warn(const std::string& s) override { warns.push_back(s); }
+  void log_error(const std::string&) override {}
+  void log_fatal(const std::string&) override {}
+};
+}  // namespace
+TEST(RollingInvariants, ReachRuleViolationIsWarned) {
+  for (auto [radius, expect_warn] : {std::pair{2, true}, std::pair{3, false}}) {
+    auto dir = tmpdir("warn");
+    auto p = params(dir);
+    p.nb_radius = radius;  // chunk 5, hysteresis 0.2, range 9: reach 9.0 (radius 2) / 14.0 (radius 3)
+    auto logger = std::make_shared<WarnLogger>();
+    { RollingOccupancyMap m(p, logger); }
+    bool warned = false;
+    for (auto& w : logger->warns) warned |= w.find("reach") != std::string::npos;
+    EXPECT_EQ(warned, expect_warn) << "radius " << radius;
+    fs::remove_all(dir);
+  }
+}

@@ -59,6 +59,19 @@ RollingOccupancyMap::RollingOccupancyMap(const AllParameters& params, std::share
     "IO Enabled: " << params_.asyncio.enable_io << "\n";
 
     logger_->log_info(log_oss.str());
+
+    // Reach rule: the window must still cover the sensor range when the reference chunk lags the robot by the
+    // hysteresis distance. With no slack (reach == range) endpoints at the range limit fall outside, and a scan step
+    // beyond the hysteresis zone costs more. Warn instead of silently dropping.
+    const double reach = (params_.nb_radius - params_.hysteresis_ratio) * params_.chunk_size;
+    if (params_.map_params.sensor_max_range > 0.0 &&
+        reach < params_.map_params.sensor_max_range + 2.0 * params_.map_params.resolution) {
+        logger_->log_warn("[RollingBonxai]: reach (radius - hysteresis) * chunk_size = " + std::to_string(reach) +
+            " m is not larger than max_range + 2 voxels = " +
+            std::to_string(params_.map_params.sensor_max_range + 2.0 * params_.map_params.resolution) +
+            " m: endpoints near the range limit will be dropped when a chunk transition is pending. "
+            "Increase neighborhood.radius or chunk_size, or lower hysteresis_ratio.");
+    }
 }
 
 RollingOccupancyMap::~RollingOccupancyMap()
