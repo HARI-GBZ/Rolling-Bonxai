@@ -216,6 +216,15 @@ public:
     [[nodiscard]] std::pair<Bonxai::CoordT, Bonxai::CoordT> worldBoundsToVoxelBounds(const ChunkCoord& chunk) const;
 
     /**
+     * @brief Chunk that owns a voxel (the chunk containing the voxel centre)
+     *
+     * This is the single rule for where a voxel is stored and looked up. worldBoundsToVoxelBounds()
+     * returns exactly the voxels for which this returns the given chunk.
+     */
+    [[nodiscard]] ChunkCoord voxelToChunkCoordinate(const Bonxai::CoordT& voxel_coord) const;
+
+
+    /**
      * @brief Get maximum boundary (corner) of chunk as 3D vector
      * 
      * Returns the upper-right-front corner of the chunk's spatial extent.

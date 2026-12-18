@@ -129,7 +129,7 @@ void RollingOccupancyMap::updateOccupancy(const std::vector<Vector3D>& points,
     CoordT source_vox_coord = c_sys_->positionToVoxelCoordinate(source);
     
     // Convert the source to chunk coordinate
-    ChunkCoord source_chunk_coord = c_sys_->positionToChunkCoordinate(source);
+    ChunkCoord source_chunk_coord = c_sys_->voxelToChunkCoordinate(source_vox_coord);
     
     // precompute bounds in terms of voxel coordinates. Each 
     const auto [source_voxel_min,source_voxel_max] = c_sys_->worldBoundsToVoxelBounds(source_chunk_coord);
@@ -170,7 +170,7 @@ void RollingOccupancyMap::updateOccupancy(const std::vector<Vector3D>& points,
         CoordT endpoint_vox_coord = c_sys_->positionToVoxelCoordinate(end_point);
 
         // Get the chunk coordinate where the endpoint lies
-        ChunkCoord endpoint_chunk_coord = c_sys_->positionToChunkCoordinate(end_point);
+        ChunkCoord endpoint_chunk_coord = c_sys_->voxelToChunkCoordinate(endpoint_vox_coord);
 
         // ----------------------------------------------------------------
         // Step 2: Dispatch the endpoint to the appropriate chunk
@@ -212,8 +212,7 @@ void RollingOccupancyMap::updateOccupancy(const std::vector<Vector3D>& points,
                 {
                     // Crossed a chunk boundary — recompute
                     // Convert voxel coord back to world position for chunk lookup
-                    Vector3D current_ray_pos = c_sys_->voxelToPositionCoordinate(coord);
-                    current_ray_chunk_coord = c_sys_->positionToChunkCoordinate(current_ray_pos);
+                    current_ray_chunk_coord = c_sys_->voxelToChunkCoordinate(coord);
                     auto bounds = c_sys_->worldBoundsToVoxelBounds(current_ray_chunk_coord);
                     current_voxel_min = bounds.first;
                     current_voxel_max = bounds.second;
@@ -752,21 +751,12 @@ void RollingOccupancyMap::shrinkToFit()
 
 bool RollingOccupancyMap::isOccupied(const Vector3D& position) const
 {
-    const ChunkCoord chunk = c_sys_->positionToChunkCoordinate(position);
-    const ManagedChunk* managed = active_chunks_.find(chunk);
-    if (!managed || !managed->getConstMap()) {
-        return false;
-    }
-
-    const CoordT coord = managed->getConstMap()->getGrid().posToCoord(
-        position.x(), position.y(), position.z());
-    return managed->getConstMap()->isOccupied(coord);
+    return isOccupied(c_sys_->positionToVoxelCoordinate(position));
 }
 
 bool RollingOccupancyMap::isOccupied(const CoordT& coord) const
 {
-    const Vector3D pos= c_sys_->voxelToPositionCoordinate(coord);
-    const ChunkCoord chunk = c_sys_->positionToChunkCoordinate(pos);
+    const ChunkCoord chunk = c_sys_->voxelToChunkCoordinate(coord);
     const ManagedChunk* managed = active_chunks_.find(chunk);
     if (!managed || !managed->getConstMap()) {
         return false;
@@ -776,21 +766,12 @@ bool RollingOccupancyMap::isOccupied(const CoordT& coord) const
 
 bool RollingOccupancyMap::isFree(const Vector3D& position) const
 {
-    const ChunkCoord chunk = c_sys_->positionToChunkCoordinate(position);
-    const ManagedChunk* managed = active_chunks_.find(chunk);
-    if (!managed || !managed->getConstMap()) {
-        return false;
-    }
-
-    const CoordT coord = managed->getConstMap()->getGrid().posToCoord(
-        position.x(), position.y(), position.z());
-    return managed->getConstMap()->isFree(coord);
+    return isFree(c_sys_->positionToVoxelCoordinate(position));
 }
 
 bool RollingOccupancyMap::isFree(const CoordT& coord) const
 {
-    const Vector3D pos= c_sys_->voxelToPositionCoordinate(coord);
-    const ChunkCoord chunk = c_sys_->positionToChunkCoordinate(pos);
+    const ChunkCoord chunk = c_sys_->voxelToChunkCoordinate(coord);
     const ManagedChunk* managed = active_chunks_.find(chunk);
     if (!managed || !managed->getConstMap()) {
         return false;
@@ -800,22 +781,13 @@ bool RollingOccupancyMap::isFree(const CoordT& coord) const
 
 bool RollingOccupancyMap::isUnknown(const Vector3D& position) const
 {
-    const ChunkCoord chunk = c_sys_->positionToChunkCoordinate(position);
-    const ManagedChunk* managed = active_chunks_.find(chunk);
-    if (!managed || !managed->getConstMap()) {
-        return true; // Unloaded chunk → unknown
-    }
-
-    const CoordT coord = managed->getConstMap()->getGrid().posToCoord(
-        position.x(), position.y(), position.z());
-    return managed->getConstMap()->isUnknown(coord);
+    return isUnknown(c_sys_->positionToVoxelCoordinate(position));
 }
 
 bool RollingOccupancyMap::isUnknown(const CoordT& coord) const
 {
     
-    const Vector3D pos= c_sys_->voxelToPositionCoordinate(coord);
-    const ChunkCoord chunk = c_sys_->positionToChunkCoordinate(pos);
+    const ChunkCoord chunk = c_sys_->voxelToChunkCoordinate(coord);
     const ManagedChunk* managed = active_chunks_.find(chunk);
     if (!managed || !managed->getConstMap()) {
         return true; // Unloaded chunk → unknown

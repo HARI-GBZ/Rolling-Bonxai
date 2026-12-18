@@ -91,16 +91,33 @@ double ChunkCoordinateSystem::chunkMaxBounds(const ChunkCoord& chunk_coord, cons
     }
 }
 
+ChunkCoord ChunkCoordinateSystem::voxelToChunkCoordinate(const Bonxai::CoordT& v) const {
+    // A voxel belongs to the chunk that contains its centre. Voxels are never split, also when the
+    // resolution does not divide the chunk size, and the answer does not depend on which point of the voxel was hit.
+    return positionToChunkCoordinate((v.x + 0.5) * voxel_resolution_,
+                                     (v.y + 0.5) * voxel_resolution_,
+                                     (v.z + 0.5) * voxel_resolution_);
+}
+
 std::pair<Bonxai::CoordT, Bonxai::CoordT> 
 ChunkCoordinateSystem::worldBoundsToVoxelBounds(const ChunkCoord& chunk) const
 {
-    const Vector3D world_min = this->chunkMinBounds(chunk);
-    const Vector3D world_max = this->chunkMaxBounds(chunk);
-
-    Bonxai::CoordT voxel_min = this->positionToVoxelCoordinate(world_min);
-    Bonxai::CoordT voxel_max = this->positionToVoxelCoordinate(world_max);
-
-    return {voxel_min, voxel_max};
+    // Voxel range [min, max) whose centres fall in the chunk, i.e. exactly the voxels with voxelToChunkCoordinate() == chunk.
+    // Start from the analytic guess and correct it with the same rule, so rounding can never disagree with it.
+    const int32_t c[3] = {chunk.x, chunk.y, chunk.z};
+    int32_t lo[3], hi[3];
+    for (int a = 0; a < 3; ++a) {
+        auto owner = [&](int32_t v) { return roundToInt((v + 0.5) * voxel_resolution_ / chunk_size_); };
+        const double min_w = (c[a] - 0.5) * chunk_size_, max_w = (c[a] + 0.5) * chunk_size_;
+        int32_t l = static_cast<int32_t>(std::ceil(min_w * voxel_inv_resolution_ - 0.5));
+        int32_t h = static_cast<int32_t>(std::ceil(max_w * voxel_inv_resolution_ - 0.5));
+        while (owner(l) < c[a]) ++l;
+        while (owner(l - 1) >= c[a]) --l;
+        while (owner(h) <= c[a]) ++h;
+        while (owner(h - 1) > c[a]) --h;
+        lo[a] = l; hi[a] = h;
+    }
+    return {Bonxai::CoordT{lo[0], lo[1], lo[2]}, Bonxai::CoordT{hi[0], hi[1], hi[2]}};
 }
 
 double ChunkCoordinateSystem::getChunkSize() const {
