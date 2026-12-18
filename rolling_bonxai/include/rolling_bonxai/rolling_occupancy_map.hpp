@@ -557,6 +557,7 @@ private:
 
     /// Counter for points dropped due to dispatch to unloaded chunks
     uint64_t dropped_points_{0};
+    uint64_t scan_counter_{0};  ///< id of the current scan, see ManagedChunk::scan_stamp_
 
     /// Pending async load futures, keyed by chunk coordinate.
     /// Entries are added when loadAsync() is called and removed when the

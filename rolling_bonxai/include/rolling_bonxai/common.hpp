@@ -278,6 +278,11 @@ private:
 
     /// @brief Threadsafe dirty tracking, true means it has been updated before since its last load
     std::atomic<bool> is_dirty_;
+
+public:
+    /// Id of the last scan that touched this chunk (set by RollingOccupancyMap::updateOccupancy)
+    uint64_t scan_stamp_{0};
+private:
 };
 
 
