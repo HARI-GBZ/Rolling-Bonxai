@@ -1,5 +1,5 @@
 // Invariant tests for the rolling map: differential against plain Bonxai, chunk boundaries,
-// update ids, non-finite input and unusable scan origins.
+// evict/reload round trip, persistence robustness, non-finite input.
 // Reaches into private state (active_chunks_, asyncio_manager_) on purpose: it compares log-odds per voxel.
 #include <gtest/gtest.h>
 #include <Eigen/Core>
@@ -254,6 +254,130 @@ TEST_P(BoundaryOwnership, HitIsFoundByPositionAndByCoordinate) {
 INSTANTIATE_TEST_SUITE_P(Res, BoundaryOwnership, ::testing::Values(0.1, 0.05, 0.2, 0.25, 0.15, 0.3));
 
 // ---------------------------------------------------------------------------------------------
+// I3: evict + reload gives back the same voxels, and later updates behave as if never evicted.
+// ---------------------------------------------------------------------------------------------
+TEST(RollingInvariants, EvictReloadEqualsNeverEvicted) {
+  auto dir_a = tmpdir("evict_a"), dir_b = tmpdir("evict_b");
+  auto p_a = params(dir_a), p_b = params(dir_b);
+  auto logger = std::make_shared<NullLogger>();
+  RollingOccupancyMap never(p_a, logger), evicted(p_b, logger);
+  Vec o(0.3, -0.2, 0.1);
+  ASSERT_TRUE(waitLoaded(never, o, 125));
+  ASSERT_TRUE(waitLoaded(evicted, o, 125));
+  Scene sc;
+  for (int i = 0; i < 20; ++i) scanBoth(never, nullptr, {}, o), void();
+  Scene s1;
+  std::vector<std::vector<Vec>> scans;
+  for (int i = 0; i < 40; ++i) scans.push_back(s1.scan(o, 1500));
+  for (int i = 0; i < 20; ++i) { never.insertPointCloud(scans[i], o, Vec(0, 0, 0), 9.0); evicted.insertPointCloud(scans[i], o, Vec(0, 0, 0), 9.0); }
+  auto before = snap(evicted);
+  // go away (jump of many chunks bypasses hysteresis), let everything save, come back
+  Vec far(60, 0, 0);
+  ASSERT_TRUE(waitLoaded(evicted, far, 125));
+  ASSERT_TRUE(evicted.asyncio_manager_->waitForPendingSaves());
+  ASSERT_TRUE(waitLoaded(evicted, o, 125));
+  auto after = snap(evicted);
+  auto d = compare(before, after);
+  std::cout << "[ info ] after evict+reload: only_before " << d.only_a << " only_after " << d.only_b << " log-odds differ " << d.value << std::endl;
+  EXPECT_EQ(d.total(), 0u) << "reload does not give back the saved voxels";
+  // continue mapping on both
+  for (int i = 20; i < 40; ++i) { never.insertPointCloud(scans[i], o, Vec(0, 0, 0), 9.0); evicted.insertPointCloud(scans[i], o, Vec(0, 0, 0), 9.0); }
+  auto d2 = compare(snap(never), snap(evicted));
+  std::cout << "[ info ] after 20 more scans: only_never " << d2.only_a << " only_evicted " << d2.only_b << " log-odds differ " << d2.value << std::endl;
+  EXPECT_EQ(d2.total(), 0u) << "mapping after reload differs from never-evicted";
+  fs::remove_all(dir_a); fs::remove_all(dir_b);
+}
+
+// ---------------------------------------------------------------------------------------------
+// I4: a chunk evicted and wanted again at once must not be loaded from a half written / missing file.
+// ---------------------------------------------------------------------------------------------
+TEST(AsyncInvariants, LoadAfterSaveSeesTheSavedData) {
+  auto dir = tmpdir("race");
+  auto be = std::make_unique<FileStorageBackend>(dir);
+  ASSERT_TRUE(be->initStorageBackend());
+  AsyncChunkManagerConfig cfg; cfg.num_load_threads = 3; cfg.num_save_threads = 1;
+  AsyncChunkManager mgr(std::move(be), cfg);
+  auto p = params(dir);
+  auto opts = options(p);
+  auto make = [&](int n) {
+    Bonxai::OccupancyMap m(0.1, opts);
+    for (int i = 0; i < n; ++i) m.addHitPoint(Bonxai::CoordT{i % 700, (i / 700) % 700, i / 490000});
+    return std::move(m.getGrid());
+  };
+  const int N = 1500000;
+  std::vector<Bonxai::VoxelGrid<Cell>> busy;
+  for (int k = 0; k < 4; ++k) busy.push_back(make(N));
+  auto target = make(N);
+  size_t want = 0;
+  target.forEachCell([&](const Cell&, const Bonxai::CoordT&) { ++want; });
+  // everything is built before the first save is queued, so the single save worker is still busy when the load is requested
+  for (int k = 0; k < 4; ++k) (void)mgr.saveAsync(ChunkCoord(10 + k, 0, 0), std::move(busy[k]));
+  (void)mgr.saveAsync(ChunkCoord(1, 2, 3), std::move(target));
+  auto fut = mgr.loadAsync(ChunkCoord(1, 2, 3), 1.0f, [&]() { return std::make_unique<Bonxai::OccupancyMap>(0.1, opts); }, [&]() { return opts; });
+  ASSERT_TRUE(fut.has_value());
+  auto loaded = fut->get();
+  size_t got = 0;
+  loaded->getGrid().forEachCell([&](const Cell&, const Bonxai::CoordT&) { ++got; });
+  std::cout << "[ info ] saved " << want << " cells, load right after the save returned " << got << std::endl;
+  EXPECT_EQ(got, want);
+  (void)mgr.waitForPendingSaves();
+  fs::remove_all(dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// I5: a truncated or garbled chunk file is detected, not loaded as a partial map.
+// ---------------------------------------------------------------------------------------------
+TEST(StorageInvariants, TruncatedChunkFileIsRejected) {
+  auto dir = tmpdir("trunc");
+  FileStorageBackend be(dir);
+  ASSERT_TRUE(be.initStorageBackend());
+  auto p = params(dir); auto opts = options(p);
+  Bonxai::OccupancyMap m(0.1, opts);
+  for (int i = 0; i < 5000; ++i) m.addHitPoint(Bonxai::CoordT{i % 70, (i / 70) % 70, i / 4900});
+  ChunkCoord c(3, 4, 5);
+  ASSERT_TRUE(be.save(c, m.getGrid()));
+  auto path = be.getChunkPath(c);
+  auto size = fs::file_size(path);
+  fs::resize_file(path, size / 2);
+  auto grid = be.load(c);
+  std::cout << "[ info ] file cut from " << size << " to " << size / 2 << " bytes, load returned " << (grid ? "a grid" : "nullptr") << std::endl;
+  EXPECT_EQ(grid, nullptr);
+  fs::remove_all(dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// I6: saving never leaves a partly written .chunk behind (written to a temp name, then renamed).
+// ---------------------------------------------------------------------------------------------
+TEST(StorageInvariants, SaveReplacesFileAtomically) {
+  auto dir = tmpdir("atomic");
+  FileStorageBackend be(dir);
+  ASSERT_TRUE(be.initStorageBackend());
+  auto p = params(dir); auto opts = options(p);
+  Bonxai::OccupancyMap m(0.1, opts);
+  for (int i = 0; i < 3000000; ++i) m.addHitPoint(Bonxai::CoordT{i % 300, (i / 300) % 300, i / 90000});
+  ChunkCoord c(0, 0, 0);
+  ASSERT_TRUE(be.save(c, m.getGrid()));
+  const auto full = fs::file_size(be.getChunkPath(c));
+  // a second, tiny save runs while another thread keeps sampling the .chunk file size
+  Bonxai::OccupancyMap m2(0.1, opts);
+  for (int i = 0; i < 10; ++i) m2.addHitPoint(Bonxai::CoordT{i, 0, 0});
+  std::atomic<bool> stop{false}; std::atomic<int> torn{0};
+  std::thread watcher([&] {
+    while (!stop) {
+      std::error_code ec;
+      auto s = fs::file_size(be.getChunkPath(c), ec);
+      if (!ec && s != full && s > 4096 && s < 4096 + 0) ++torn;
+      if (!ec && s == 0) ++torn;  // truncated by open(trunc) before the data is written
+    }
+  });
+  for (int i = 0; i < 120; ++i) ASSERT_TRUE(be.save(c, (i % 2 ? m2 : m).getGrid()));
+  stop = true; watcher.join();
+  std::cout << "[ info ] observed " << torn << " times an empty .chunk while it was being replaced" << std::endl;
+  EXPECT_EQ(torn.load(), 0);
+  fs::remove_all(dir);
+}
+
+// ---------------------------------------------------------------------------------------------
 // I7: NaN / inf / huge points must not change the map or crash.
 // ---------------------------------------------------------------------------------------------
 TEST(RollingInvariants, NonFinitePointsAreIgnored) {
@@ -275,6 +399,29 @@ TEST(RollingInvariants, NonFinitePointsAreIgnored) {
   std::cout << "[ info ] with 5 bad points per scan: only_clean " << d.only_a << " only_dirty " << d.only_b << " differ " << d.value << std::endl;
   EXPECT_EQ(d.total(), 0u);
   fs::remove_all(dir_a); fs::remove_all(dir_b);
+}
+
+// ---------------------------------------------------------------------------------------------
+// I8: dirty chunks still resident when the map is destroyed are written (mapping session survives shutdown).
+// ---------------------------------------------------------------------------------------------
+TEST(RollingInvariants, ShutdownKeepsResidentData) {
+  auto dir = tmpdir("shutdown");
+  auto logger = std::make_shared<NullLogger>();
+  Snap before;
+  Vec o(0.3, -0.2, 0.1);
+  {
+    RollingOccupancyMap m(params(dir), logger);
+    ASSERT_TRUE(waitLoaded(m, o, 125));
+    Scene sc;
+    for (int i = 0; i < 10; ++i) m.insertPointCloud(sc.scan(o, 1000), o, Vec(0, 0, 0), 9.0);
+    before = snap(m);
+  }
+  RollingOccupancyMap again(params(dir), logger);
+  ASSERT_TRUE(waitLoaded(again, o, 125));
+  auto d = compare(before, snap(again));
+  std::cout << "[ info ] cells before shutdown " << before.cells.size() << ", lost after restart " << d.only_a << std::endl;
+  EXPECT_EQ(d.total(), 0u);
+  fs::remove_all(dir);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -405,4 +552,56 @@ TEST(RollingInvariants, UpdateIdRunsOutWithoutSkippingAHit) {
   ASSERT_NE(c, nullptr);
   const int32_t expected = std::min<int32_t>(Cell().probability_log + 3 * opts.prob_hit_log, opts.clamp_max_log);
   EXPECT_EQ(c->probability_log, expected);
+}
+
+// Two saves of one chunk queued back to back with two save threads: the file must end up as the second (newest) one.
+// Before, both wrote the same temp file at once (damaged file, empty map) or the older one landed last.
+TEST(RollingInvariants, TwoSavesOfOneChunkKeepTheNewest) {
+  auto p = params("", 0.1, 5.0);
+  auto opts = options(p);
+  int newest = 0, older = 0, empty = 0;
+  for (int rep = 0; rep < 20; ++rep) {
+    auto dir = tmpdir("twosaves");
+    auto be = std::make_unique<FileStorageBackend>(dir);
+    ASSERT_TRUE(be->initStorageBackend());
+    AsyncChunkManagerConfig cfg; cfg.num_load_threads = 1; cfg.num_save_threads = 2;
+    AsyncChunkManager mgr(std::move(be), cfg);
+    Bonxai::OccupancyMap big(0.1, opts), small(0.1, opts);
+    for (int i = 0; i < 800000; ++i) big.addHitPoint(Bonxai::CoordT{i % 200, (i / 200) % 200, i / 40000});
+    for (int i = 0; i < 7; ++i) small.addHitPoint(Bonxai::CoordT{i, -i, 3});
+    auto s1 = mgr.saveAsync(ChunkCoord(0, 0, 0), std::move(big.getGrid()));
+    auto s2 = mgr.saveAsync(ChunkCoord(0, 0, 0), std::move(small.getGrid()));
+    EXPECT_TRUE(s1.get());
+    EXPECT_TRUE(s2.get());
+    auto f = mgr.loadAsync(ChunkCoord(0, 0, 0), 1.0f, [&] { return std::make_unique<Bonxai::OccupancyMap>(0.1, opts); }, [&] { return opts; });
+    ASSERT_TRUE(f.has_value());
+    auto m = f->get();
+    size_t n = 0; m->getGrid().forEachCell([&](const Cell&, const Bonxai::CoordT&) { ++n; });
+    (n == 7 ? newest : n == 0 ? empty : older)++;
+    fs::remove_all(dir);
+  }
+  std::cout << "[ info ] 20 reps: newest kept " << newest << ", older " << older << ", empty " << empty << std::endl;
+  EXPECT_EQ(newest, 20);
+}
+
+// A load whose map factory throws reports the exception through its future. Before, the worker set the promise twice
+// on a load exception (future_error) and did not catch factory exceptions at all: either one ended the process.
+TEST(RollingInvariants, FailedLoadReportsThroughTheFuture) {
+  auto p = params("", 0.1, 5.0);
+  auto opts = options(p);
+  auto dir = tmpdir("failload");
+  auto be = std::make_unique<FileStorageBackend>(dir);
+  ASSERT_TRUE(be->initStorageBackend());
+  AsyncChunkManagerConfig cfg; cfg.num_load_threads = 1; cfg.num_save_threads = 1;
+  AsyncChunkManager mgr(std::move(be), cfg);
+  auto f = mgr.loadAsync(ChunkCoord(3, -1, 0), 1.0f,
+                         []() -> std::unique_ptr<Bonxai::OccupancyMap> { throw std::runtime_error("factory failed"); },
+                         [&] { return opts; });
+  ASSERT_TRUE(f.has_value());
+  EXPECT_THROW(f->get(), std::runtime_error);
+  // the worker is still alive
+  auto g = mgr.loadAsync(ChunkCoord(4, -1, 0), 1.0f, [&] { return std::make_unique<Bonxai::OccupancyMap>(0.1, opts); }, [&] { return opts; });
+  ASSERT_TRUE(g.has_value());
+  EXPECT_NE(g->get(), nullptr);
+  fs::remove_all(dir);
 }
