@@ -439,6 +439,6 @@ TEST(PlainInvariants, ObservationThreeScansLaterIsNotSkipped) {
   map.insertPointCloud(pa, origin, 9.0);  // 3 scans after the first observation of ca
   const auto* cell = map.getGrid().createConstAccessor().value(ca);
   ASSERT_NE(cell, nullptr);
-  std::cout << "[ info ] log-odds after two hits three scans apart: " << cell->probability_log << " (two hits = " << 2 * opts.prob_hit_log << ")" << std::endl;
-  EXPECT_EQ(cell->probability_log, 2 * opts.prob_hit_log);
+  std::cout << "[ info ] log-odds after two hits three scans apart: " << cell->probability_log << " (two hits = " << Cell().probability_log + 2 * opts.prob_hit_log << ")" << std::endl;
+  EXPECT_EQ(cell->probability_log, Cell().probability_log + 2 * opts.prob_hit_log);
 }
