@@ -30,7 +30,8 @@ AsyncChunkManager::AsyncChunkManager(
 AsyncChunkManager::~AsyncChunkManager() 
 {
     // Signal all workers to stop
-    stop_.store(true);
+    { std::lock_guard<std::mutex> lock(saving_mutex_); stop_.store(true); }
+    saving_cv_.notify_all();
 
     // Shutdown both queues — this unblocks any workers waiting on pop()
     load_queue_.shutdown();
@@ -129,6 +130,7 @@ AsyncChunkManager::saveAsync(const ChunkCoord& coord,
     // Increment in-flight counter before enqueue so waitForPendingSaves
     // never sees a transient state where the queue is empty but work is pending
     inflight_saves_.fetch_add(1, std::memory_order_acq_rel);
+    { std::lock_guard<std::mutex> lock(saving_mutex_); ++saving_[coord]; }
 
     // The request packet
     SaveRequest request;
@@ -141,6 +143,7 @@ AsyncChunkManager::saveAsync(const ChunkCoord& coord,
     } catch (const std::runtime_error&) {
         // Queue was shut down — decrement counter, report failure
         inflight_saves_.fetch_sub(1, std::memory_order_acq_rel);
+        finishSaving(coord);
         promise->set_value(false);
     }
 
@@ -212,6 +215,10 @@ void AsyncChunkManager::loadWorkerLoop()
 
         std::unique_ptr<Bonxai::VoxelGrid<Bonxai::Occupancy::CellOcc>> grid_ptr {nullptr};
         if (config_.enable_io) {
+            // a save of this chunk that is still queued or running must land before we read the file
+            std::unique_lock<std::mutex> saving_lock(saving_mutex_);
+            saving_cv_.wait(saving_lock, [&] { return stop_.load() || saving_.find(request.coord) == saving_.end(); });
+            saving_lock.unlock();
             try {
                 grid_ptr = backend_->load(request.coord);
             } 
@@ -294,10 +301,22 @@ void AsyncChunkManager::saveWorkerLoop()
             std::cerr << oss.str() << std::endl;
         }
 
-        // Decrement in-flight counter and notify waitForPendingSaves
-        inflight_saves_.fetch_sub(1, std::memory_order_acq_rel);
+        // Decrement in-flight counter and notify waitForPendingSaves and loads waiting for this chunk.
+        // The counter changes under the mutex the waiters use, so a notify cannot fall between their check and their wait.
+        { std::lock_guard<std::mutex> lock(saves_done_mutex_); inflight_saves_.fetch_sub(1, std::memory_order_acq_rel); }
         saves_done_cv_.notify_all();
+        finishSaving(request.coord);
     }
+}
+
+void AsyncChunkManager::finishSaving(const ChunkCoord& coord)
+{
+    {
+        std::lock_guard<std::mutex> lock(saving_mutex_);
+        auto it = saving_.find(coord);
+        if (it != saving_.end() && --it->second == 0) { saving_.erase(it); }
+    }
+    saving_cv_.notify_all();
 }
 
 void AsyncChunkManager::removePendingLoad(const ChunkCoord& coord)
