@@ -164,132 +164,115 @@ void RollingOccupancyMap::updateOccupancy(const std::vector<Vector3D>& points,
     // square of max range for quick comparisons
     const double max_range_sq = max_range * max_range;
 
-    // Convert the source to voxel coordinate
-    CoordT source_vox_coord = c_sys_->positionToVoxelCoordinate(source);
-    
-    // Convert the source to chunk coordinate
-    ChunkCoord source_chunk_coord = c_sys_->voxelToChunkCoordinate(source_vox_coord);
-    
-    // precompute bounds in terms of voxel coordinates. Each 
-    const auto [source_voxel_min,source_voxel_max] = c_sys_->worldBoundsToVoxelBounds(source_chunk_coord);
-    auto current_voxel_min = source_voxel_min;
-    auto current_voxel_max = source_voxel_max;
+    const CoordT source_vox_coord = c_sys_->positionToVoxelCoordinate(source);
+    const uint64_t scan_id = ++scan_counter_;
 
-    // Current ray chunk. This will keep track as we walk along the ray
-    ChunkCoord current_ray_chunk_coord = source_chunk_coord;
+    // Chunks touched in this scan, each listed once (ManagedChunk::scan_stamp_), so they can be committed at the end.
+    std::vector<ManagedChunk*> touched;
+    touched.reserve(64);
 
-    // Touched chunks
-    std::unordered_set<ChunkCoord, ChunkCoordHash> touched_chunks;
+    // Resolve a chunk once per scan and per crossing. Returns the map to write to, or nullptr if the chunk is not loaded.
+    auto mapOf = [&](const ChunkCoord& coord) -> Bonxai::OccupancyMap* {
+        ManagedChunk* managed = active_chunks_.find(coord);
+        if (!managed || !managed->isMapValid()) { return nullptr; }
+        if (managed->scan_stamp_ != scan_id) {
+            managed->scan_stamp_ = scan_id;
+            touched.push_back(managed);
+        }
+        return managed->getMutableMap();  // marks the chunk dirty
+    };
 
-    // Endpoint voxels that were dispatched; their rays are traced after all endpoints are updated,
-    // so a ray of an earlier point cannot block the hit of a later point (plain Bonxai order)
-    std::vector<CoordT> ray_ends;
-    ray_ends.reserve(points.size());
+    // ----------------------------------------------------------------
+    // Pass 1: classify every point and update the endpoint voxels. Each distinct endpoint voxel is queued
+    // once in its chunk. Endpoints go first, so a hit is never lost to a ray from an earlier point (plain Bonxai order).
+    // ----------------------------------------------------------------
+    ChunkCoord last_coord(0, 0, 0);
+    Bonxai::OccupancyMap* last_map = nullptr;
+    bool have_last = false;
 
     for (const auto& point : points) {
-        // ----------------------------------------------------------------
-        // Step 1: Classify hit vs miss
-        // ----------------------------------------------------------------
         if (!point.allFinite()) {
             ++dropped_points_;
             continue;
         }
-        
-        // Vector from source to the point
-        Vector3D source2pointvec = point - source;
-
-        // Compute the distance squared
-        double dist_squared_source2point = source2pointvec.squaredNorm();
+        const Vector3D source2pointvec = point - source;
+        const double dist_squared_source2point = source2pointvec.squaredNorm();
 
         Vector3D end_point;
         bool is_hit;
-
         if (dist_squared_source2point >= max_range_sq) {
-            // need to clip it
             end_point = source + (source2pointvec / std::sqrt(dist_squared_source2point)) * max_range;
             is_hit = false;
-        }
-        else {
+        } else {
             end_point = point;
             is_hit = true;
         }
 
-        // Convert endpoint to a voxel coord
-        CoordT endpoint_vox_coord = c_sys_->positionToVoxelCoordinate(end_point);
+        const CoordT endpoint_vox_coord = c_sys_->positionToVoxelCoordinate(end_point);
+        const ChunkCoord endpoint_chunk_coord = c_sys_->voxelToChunkCoordinate(endpoint_vox_coord);
 
-        // Get the chunk coordinate where the endpoint lies
-        ChunkCoord endpoint_chunk_coord = c_sys_->voxelToChunkCoordinate(endpoint_vox_coord);
-
-        // ----------------------------------------------------------------
-        // Step 2: Dispatch the endpoint to the appropriate chunk
-        // ----------------------------------------------------------------
-        ManagedChunk* endpoint_chunk = active_chunks_.find(endpoint_chunk_coord);
-
-        // Check if the end point chunk is valid
-        if (!endpoint_chunk || !endpoint_chunk->isMapValid()) {
+        if (!have_last || endpoint_chunk_coord != last_coord) {
+            last_map = mapOf(endpoint_chunk_coord);
+            last_coord = endpoint_chunk_coord;
+            have_last = true;
+        }
+        if (!last_map) {
             ++dropped_points_;
-            continue; //onwards to the next point
+            continue;
         }
-
-        // Grab a pointer to the map from the endpoint chunk
-        Bonxai::OccupancyMap* endpoint_mutable_map = endpoint_chunk->getMutableMap();
-
         if (is_hit) {
-            endpoint_mutable_map->addHitPoint(endpoint_vox_coord);
+            last_map->addHitPoint(endpoint_vox_coord);
         } else {
-            endpoint_mutable_map->addMissPoint(endpoint_vox_coord);
+            last_map->addMissEndpoint(endpoint_vox_coord);
         }
-        touched_chunks.insert(endpoint_chunk_coord);
-        ray_ends.push_back(endpoint_vox_coord);
     }
 
-    for (const auto& endpoint_vox_coord : ray_ends) {
-        // ----------------------------------------------------------------
-        // Step 3: Raytrace source → endpoint, dispatch intermediates
-        // ----------------------------------------------------------------
-        // Reset ray-walk state to source chunk for each ray
-        current_voxel_min = source_voxel_min;
-        current_voxel_max = source_voxel_max;
-        current_ray_chunk_coord = source_chunk_coord;
+    // ----------------------------------------------------------------
+    // Pass 2: one ray from the source to every distinct endpoint voxel. The chunk is looked up again only
+    // when the ray leaves the chunk bounds.
+    // ----------------------------------------------------------------
+    const ChunkCoord source_chunk_coord = c_sys_->voxelToChunkCoordinate(source_vox_coord);
+    const auto [source_voxel_min, source_voxel_max] = c_sys_->worldBoundsToVoxelBounds(source_chunk_coord);
+    Bonxai::OccupancyMap* const source_map = mapOf(source_chunk_coord);
 
-        Bonxai::Occupancy::RayIterator(
-            source_vox_coord, endpoint_vox_coord,
-            [&](const CoordT& coord) -> bool 
+    CoordT cur_min = source_voxel_min, cur_max = source_voxel_max;
+    Bonxai::OccupancyMap* cur_map = source_map;
+
+    auto walk = [&](const CoordT& end) {
+        cur_min = source_voxel_min;
+        cur_max = source_voxel_max;
+        cur_map = source_map;
+        Bonxai::Occupancy::RayIterator(source_vox_coord, end, [&](const CoordT& coord) -> bool {
+            if (coord.x < cur_min.x || coord.x >= cur_max.x ||
+                coord.y < cur_min.y || coord.y >= cur_max.y ||
+                coord.z < cur_min.z || coord.z >= cur_max.z)
             {
-                // Boundary-check optimization: 6 integer comparisons
-                if (coord.x < current_voxel_min.x || coord.x >= current_voxel_max.x ||
-                    coord.y < current_voxel_min.y || coord.y >= current_voxel_max.y ||
-                    coord.z < current_voxel_min.z || coord.z >= current_voxel_max.z)
-                {
-                    // Crossed a chunk boundary — recompute
-                    // Convert voxel coord back to world position for chunk lookup
-                    current_ray_chunk_coord = c_sys_->voxelToChunkCoordinate(coord);
-                    auto bounds = c_sys_->worldBoundsToVoxelBounds(current_ray_chunk_coord);
-                    current_voxel_min = bounds.first;
-                    current_voxel_max = bounds.second;
-                }
-
-                // Find the chunk and dispatch the miss point
-                ManagedChunk* ray_managed = active_chunks_.find(current_ray_chunk_coord);
-                if (ray_managed && ray_managed->isMapValid()) {
-                    ray_managed->getMutableMap()->addMissPoint(coord);
-                    touched_chunks.insert(current_ray_chunk_coord);
-                }
-                // If chunk not loaded, silently skip this voxel
-                // (no dropped_points_ increment — only endpoints count as drops)
-
-                return true; // Continue ray iteration
+                const ChunkCoord ray_chunk = c_sys_->voxelToChunkCoordinate(coord);
+                const auto bounds = c_sys_->worldBoundsToVoxelBounds(ray_chunk);
+                cur_min = bounds.first;
+                cur_max = bounds.second;
+                cur_map = mapOf(ray_chunk);
             }
-        );
+            // chunk not loaded: silently skip this voxel (only endpoints count as dropped)
+            if (cur_map) { cur_map->addFreeVoxel(coord); }
+            return true;
+        });
+    };
+
+    // mapOf() appends chunks while rays cross into neighbours; only the first n1 hold queued endpoints.
+    const size_t n1 = touched.size();
+    for (size_t i = 0; i < n1; ++i) {
+        // free voxels never change the endpoint lists, so iterating them while rays run is safe
+        const Bonxai::OccupancyMap* m = touched[i]->getConstMap();
+        for (const auto& end : m->pendingHitCoords()) { walk(end); }
+        for (const auto& end : m->pendingMissCoords()) { walk(end); }
     }
+
     // ----------------------------------------------------------------
-    // Step 4: Finalise all touched chunks
+    // Finalise all touched chunks: every one starts a new update cycle
     // ----------------------------------------------------------------
-    for (const auto& chunk_coord : touched_chunks) {
-        ManagedChunk* managed = active_chunks_.find(chunk_coord);
-        if (managed && managed->isMapValid()) {
-            managed->getMutableMap()->updateFreeCellsPreRayTrace();
-        }
+    for (ManagedChunk* managed : touched) {
+        managed->getMutableMap()->commitScan();
     }
 }
 

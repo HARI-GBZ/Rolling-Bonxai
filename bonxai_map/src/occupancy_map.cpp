@@ -404,6 +404,28 @@ void OccupancyMap::updateFreeCells(const Vector3D& origin) {
     incrementUpdateCount();
 }
 
+void OccupancyMap::addMissEndpoint(const CoordT& coord) {
+    ensureAccessorValid();
+    ++total_insertions_;
+    ++miss_points_added_;
+
+    Occupancy::CellOcc* cell = accessor_->value(coord, true);
+    if (cell->update_id != update_count_) {
+        cell->probability_log = std::max(
+            cell->probability_log + options_.prob_miss_log,
+            options_.clamp_min_log
+        );
+        cell->update_id = update_count_;
+        miss_coords_.push_back(coord);
+    }
+}
+
+void OccupancyMap::commitScan() {
+    hit_coords_.clear();
+    miss_coords_.clear();
+    incrementUpdateCount();
+}
+
 void OccupancyMap::updateFreeCellsPreRayTrace() {
     if (hit_coords_.empty() && miss_coords_.empty()) {
         return;
