@@ -191,6 +191,17 @@ if(BUILD_TESTING)
     bonxai_map
   )
 
+  ## Invariant tests (differential vs plain Bonxai, evict/reload, persistence); link the shared lib, it has the async manager
+  ament_add_gtest(test_invariants
+    test/test_invariants.cpp
+  )
+  target_include_directories(test_invariants PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+  )
+  target_link_libraries(test_invariants ${PROJECT_NAME})
+  ament_target_dependencies(test_invariants Eigen3 bonxai_core bonxai_map)
+
   ## Chunk Storage tests
   ament_add_gtest(test_chunk_storage
     test/test_chunk_storage.cpp
