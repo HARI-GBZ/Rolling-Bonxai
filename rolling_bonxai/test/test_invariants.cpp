@@ -48,6 +48,7 @@
 #include "rolling_bonxai/rolling_occupancy_map.hpp"
 #include "rolling_bonxai/async_chunk_manager.hpp"
 #include "rolling_bonxai/file_storage_backend.hpp"
+#include "rolling_bonxai/transition_manager.hpp"
 #undef private
 
 namespace fs = std::filesystem;
@@ -455,6 +456,7 @@ TEST_P(ReachRule, NoEndpointDroppedWhileDriving) {
   auto p = params(dir);
   p.nb_radius = radius;  // 2: (2 - 0.2) * 5 = 9 m, exactly the sensor range (the default); 3: 14 m, slack
   auto logger = std::make_shared<NullLogger>();
+  {  // the map's destructor finishes its saves before the folder is removed
   RollingOccupancyMap m(p, logger);
   Vec o(0, 0, 0);
   ASSERT_TRUE(waitLoaded(m, o, (2 * radius + 1) * (2 * radius + 1) * (2 * radius + 1)));
@@ -478,6 +480,7 @@ TEST_P(ReachRule, NoEndpointDroppedWhileDriving) {
   }
   std::cout << "[ info ] radius " << radius << " direction (" << dir_v[0] << "," << dir_v[1] << "," << dir_v[2] << "): steps with dropped endpoints " << steps << " of 400, worst " << worst << " of 600" << std::endl;
   EXPECT_EQ(m.dropped_points_ - before, 0u);
+  }
   fs::remove_all(dir);
 }
 INSTANTIATE_TEST_SUITE_P(Dir, ReachRule, ::testing::Combine(::testing::Values(2, 3),
@@ -532,4 +535,142 @@ TEST(RollingInvariants, ReachRuleViolationIsWarned) {
     EXPECT_EQ(warned, expect_warn) << "radius " << radius;
     fs::remove_all(dir);
   }
+}
+
+// One chunk rule everywhere: chunk c is [c*s - s/2, c*s + s/2). On every face (and one ulp either side), the position is
+// in the chunk it maps to, its distance to the boundary is >= 0, and the transition manager accepts it (it threw on a
+// negative face before: the rounding sent -s/2 to chunk -1 while the bounds put it in chunk 0).
+TEST(RollingInvariants, PositionIsInTheChunkItMapsTo) {
+  size_t checked = 0;
+  for (double s : {5.0, 2.5, 10.0, 0.3, 0.7}) {
+    ChunkCoordinateSystem cs(0.1, s);
+    for (int c = -40; c <= 40; ++c) {
+      const double face = (c - 0.5) * s;
+      for (double x : {face, std::nextafter(face, -1e9), std::nextafter(face, 1e9)}) {
+        const Vec p(x, 0.3 * s, -x);
+        const ChunkCoord k = cs.positionToChunkCoordinate(p);
+        ASSERT_TRUE(cs.isPositionInChunk(p, k)) << "s " << s << " x " << x;
+        ASSERT_GE(cs.distanceToBoundary(p, k), 0.0) << "s " << s << " x " << x;
+        ++checked;
+      }
+      // exact faces land in the upper chunk (c * 5 - 2.5 is exact in binary)
+      if (s == 5.0) { EXPECT_EQ(cs.positionToChunkCoordinate(Vec(c * 5.0 - 2.5, 0, 0)).x, c) << "c " << c; }
+    }
+  }
+  for (double x : {2.5, -2.5, -7.5, -12.5}) {
+    ChunkCoordinateSystem cs(0.1, 5.0);
+    TransitionManager tm(0.2, cs);
+    TransitionManagerContext ctx;
+    ctx.ego_position = Vec(x, -2.5, -2.5);
+    ctx.ego_velocity = Vec(0, 0, 0);
+    tm.shouldTriggerTransition(ctx);
+    EXPECT_NO_THROW(tm.shouldTriggerTransition(ctx)) << "robot on the face x = " << x;
+  }
+  std::cout << "[ info ] " << checked << " face positions checked" << std::endl;
+}
+
+// A scan with an unusable origin (bad TF or odometry) is skipped: no hang, no throw, the map is unchanged, and the
+// next good scan is used normally. A NaN origin hung before (NaN to int in the ray bounds).
+TEST(RollingInvariants, UnusableScanOriginIsSkipped) {
+  auto dir = tmpdir("bad_origin");
+  auto logger = std::make_shared<NullLogger>();
+  {  // the map's destructor finishes its saves before the folder is removed
+  RollingOccupancyMap m(params(dir), logger);
+  Vec o(0.3, -0.2, 0.1);
+  ASSERT_TRUE(waitLoaded(m, o, 125));
+  Scene sc;
+  m.insertPointCloud(sc.scan(o, 1000), o, Vec(0, 0, 0), 9.0);
+  const auto before = snap(m);
+  const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto pts = sc.scan(o, 1000);
+  m.insertPointCloud(pts, Vec(nan, 0, 0), Vec(0, 0, 0), 9.0);
+  m.insertPointCloud(pts, Vec(0, -inf, 0), Vec(0, 0, 0), 9.0);
+  m.insertPointCloud(pts, o, Vec(nan, 0, 0), 9.0);
+  m.insertPointCloud(pts, o, Vec(0, 0, 0), nan);
+  m.insertPointCloud(pts, o, Vec(0, 0, 0), -1.0);
+  m.insertPointCloud(pts, Vec(1e12, 0, 0), Vec(0, 0, 0), 9.0);
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  EXPECT_LT(ms, 1000.0);
+  auto d = compare(before, snap(m));
+  EXPECT_EQ(d.total(), 0u);
+  m.insertPointCloud(pts, o, Vec(0, 0, 0), 9.0);
+  EXPECT_GT(compare(before, snap(m)).total(), 0u);
+  std::cout << "[ info ] 6 bad origins skipped in " << ms << " ms" << std::endl;
+  }
+  fs::remove_all(dir);
+}
+
+// The update id never repeats: when it runs out (INT32_MAX) every cell is marked "never updated" and the ids start again,
+// so the next hit of a cell counts even if the cell was last updated with id 1. Before, ++INT32_MAX was signed overflow
+// and the wrapped id 1 matched that cell, so its hit was skipped.
+TEST(RollingInvariants, UpdateIdRunsOutWithoutSkippingAHit) {
+  auto p = params("", 0.1, 5.0);
+  auto opts = options(p);
+  Bonxai::OccupancyMap m(0.1, opts);
+  const Bonxai::CoordT a{1, 2, 3};
+  m.addHitPoint(a);  // stored with id 1
+  m.commitScan();
+  m.update_count_ = std::numeric_limits<int32_t>::max();
+  m.addHitPoint(a);  // stored with id INT32_MAX
+  m.commitScan();    // the id runs out here
+  EXPECT_EQ(m.update_count_, 1);
+  m.addHitPoint(a);
+  m.commitScan();
+  const auto* c = m.getGrid().createConstAccessor().value(a);
+  ASSERT_NE(c, nullptr);
+  const int32_t expected = std::min<int32_t>(Cell().probability_log + 3 * opts.prob_hit_log, opts.clamp_max_log);
+  EXPECT_EQ(c->probability_log, expected);
+}
+
+// Two saves of one chunk queued back to back with two save threads: the file must end up as the second (newest) one.
+// Before, both wrote the same temp file at once (damaged file, empty map) or the older one landed last.
+TEST(RollingInvariants, TwoSavesOfOneChunkKeepTheNewest) {
+  auto p = params("", 0.1, 5.0);
+  auto opts = options(p);
+  int newest = 0, older = 0, empty = 0;
+  for (int rep = 0; rep < 20; ++rep) {
+    auto dir = tmpdir("twosaves");
+    auto be = std::make_unique<FileStorageBackend>(dir);
+    ASSERT_TRUE(be->initStorageBackend());
+    AsyncChunkManagerConfig cfg; cfg.num_load_threads = 1; cfg.num_save_threads = 2;
+    AsyncChunkManager mgr(std::move(be), cfg);
+    Bonxai::OccupancyMap big(0.1, opts), small(0.1, opts);
+    for (int i = 0; i < 800000; ++i) big.addHitPoint(Bonxai::CoordT{i % 200, (i / 200) % 200, i / 40000});
+    for (int i = 0; i < 7; ++i) small.addHitPoint(Bonxai::CoordT{i, -i, 3});
+    auto s1 = mgr.saveAsync(ChunkCoord(0, 0, 0), std::move(big.getGrid()));
+    auto s2 = mgr.saveAsync(ChunkCoord(0, 0, 0), std::move(small.getGrid()));
+    EXPECT_TRUE(s1.get());
+    EXPECT_TRUE(s2.get());
+    auto f = mgr.loadAsync(ChunkCoord(0, 0, 0), 1.0f, [&] { return std::make_unique<Bonxai::OccupancyMap>(0.1, opts); }, [&] { return opts; });
+    ASSERT_TRUE(f.has_value());
+    auto m = f->get();
+    size_t n = 0; m->getGrid().forEachCell([&](const Cell&, const Bonxai::CoordT&) { ++n; });
+    (n == 7 ? newest : n == 0 ? empty : older)++;
+    fs::remove_all(dir);
+  }
+  std::cout << "[ info ] 20 reps: newest kept " << newest << ", older " << older << ", empty " << empty << std::endl;
+  EXPECT_EQ(newest, 20);
+}
+
+// A load whose map factory throws reports the exception through its future. Before, the worker set the promise twice
+// on a load exception (future_error) and did not catch factory exceptions at all: either one ended the process.
+TEST(RollingInvariants, FailedLoadReportsThroughTheFuture) {
+  auto p = params("", 0.1, 5.0);
+  auto opts = options(p);
+  auto dir = tmpdir("failload");
+  auto be = std::make_unique<FileStorageBackend>(dir);
+  ASSERT_TRUE(be->initStorageBackend());
+  AsyncChunkManagerConfig cfg; cfg.num_load_threads = 1; cfg.num_save_threads = 1;
+  AsyncChunkManager mgr(std::move(be), cfg);
+  auto f = mgr.loadAsync(ChunkCoord(3, -1, 0), 1.0f,
+                         []() -> std::unique_ptr<Bonxai::OccupancyMap> { throw std::runtime_error("factory failed"); },
+                         [&] { return opts; });
+  ASSERT_TRUE(f.has_value());
+  EXPECT_THROW(f->get(), std::runtime_error);
+  // the worker is still alive
+  auto g = mgr.loadAsync(ChunkCoord(4, -1, 0), 1.0f, [&] { return std::make_unique<Bonxai::OccupancyMap>(0.1, opts); }, [&] { return opts; });
+  ASSERT_TRUE(g.has_value());
+  EXPECT_NE(g->get(), nullptr);
+  fs::remove_all(dir);
 }
