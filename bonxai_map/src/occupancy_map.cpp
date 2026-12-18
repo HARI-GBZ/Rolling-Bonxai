@@ -67,6 +67,9 @@ OccupancyMap::OccupancyMap(const Occupancy::OccupancyOptions& options,
     : grid_(std::move(grid)),
       options_(options)
 {
+    // The cycle id of each cell belongs to the map that wrote it; this map starts a new cycle sequence at 1,
+    // so a stored id of 1..3 would block the first update of that cell. Reset to "not updated" (4).
+    grid_.forEachCell([](Occupancy::CellOcc& cell, const CoordT&) { cell.update_id = 4; });
     hit_coords_.reserve(1024);
     miss_coords_.reserve(4096);
 }
