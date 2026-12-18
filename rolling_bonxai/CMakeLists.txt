@@ -202,6 +202,18 @@ if(BUILD_TESTING)
   target_link_libraries(test_invariants ${PROJECT_NAME})
   ament_target_dependencies(test_invariants Eigen3 bonxai_core bonxai_map)
 
+  ## Review tests (adversarial properties; -DREVIEW_BASE builds them against older code)
+  ament_add_gtest(test_review
+    test/test_review.cpp
+    TIMEOUT 1800
+  )
+  target_include_directories(test_review PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+  )
+  target_link_libraries(test_review ${PROJECT_NAME})
+  ament_target_dependencies(test_review Eigen3 bonxai_core bonxai_map)
+
   ## Chunk Storage tests
   ament_add_gtest(test_chunk_storage
     test/test_chunk_storage.cpp
