@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "rolling_bonxai/common.hpp"
 #include "rolling_bonxai/task_queue.hpp"
@@ -259,6 +260,7 @@ private:
         ChunkCoord coord;
         std::unique_ptr<Bonxai::VoxelGrid<Bonxai::Occupancy::CellOcc>> griduptr;  // Owns the moved grid
         std::shared_ptr<std::promise<bool>> promise;
+        uint64_t seq{0};  ///< Order of the request among all saves (newest_save_)
 
     };
 
@@ -326,6 +328,11 @@ private:
     std::mutex saving_mutex_;
     std::condition_variable saving_cv_;
     std::unordered_map<ChunkCoord, int, ChunkCoordHash> saving_;
+    /// One file write per chunk at a time, and only of the newest queued version: with several save threads two
+    /// saves of a chunk would otherwise share its temp file, and an older version could land after a newer one.
+    uint64_t save_seq_{0};
+    std::unordered_map<ChunkCoord, uint64_t, ChunkCoordHash> newest_save_;
+    std::unordered_set<ChunkCoord, ChunkCoordHash> writing_;
     std::mutex saves_done_mutex_;
     std::condition_variable saves_done_cv_;
 
