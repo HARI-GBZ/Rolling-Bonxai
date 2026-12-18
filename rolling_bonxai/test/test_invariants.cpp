@@ -242,8 +242,10 @@ TEST_P(BoundaryOwnership, HitIsFoundByPositionAndByCoordinate) {
         auto c = Bonxai::PosToCoord(Bonxai::ConvertPoint<Bonxai::Point3D>(hit), 1.0 / res);
         if (rolling.isUnknown(c)) ++bad_coord;
       }
+  const auto dup = snap(rolling).duplicates;
   std::cout << "[ info ] res " << res << ": " << n << " hits, not found by position " << bad_pos
-            << ", not found by voxel coordinate " << bad_coord << std::endl;
+            << ", not found by voxel coordinate " << bad_coord << ", voxels stored in two chunks " << dup << std::endl;
+  EXPECT_EQ(dup, 0u);
   EXPECT_EQ(bad_pos, 0u);
   EXPECT_EQ(bad_coord, 0u);
   fs::remove_all(dir);
@@ -419,4 +421,24 @@ TEST(RollingInvariants, ShutdownKeepsResidentData) {
   std::cout << "[ info ] cells before shutdown " << before.cells.size() << ", lost after restart " << d.only_a << std::endl;
   EXPECT_EQ(d.total(), 0u);
   fs::remove_all(dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// I9: a cell observed again exactly three scans later still gets its update (cycle ids 1,2,3 repeat every 3 scans).
+// ---------------------------------------------------------------------------------------------
+TEST(PlainInvariants, ObservationThreeScansLaterIsNotSkipped) {
+  auto p = params(tmpdir("cycle"));
+  auto opts = options(p);
+  Bonxai::OccupancyMap map(0.1, opts);
+  const Vec origin(0, 0, 0), a(3.05, 0.05, 0.05), b(0.05, 3.05, 0.05);
+  std::vector<Vec> pa{a}, pb{b};
+  const auto ca = map.getGrid().posToCoord(a);
+  map.insertPointCloud(pa, origin, 9.0);
+  map.insertPointCloud(pb, origin, 9.0);
+  map.insertPointCloud(pb, origin, 9.0);
+  map.insertPointCloud(pa, origin, 9.0);  // 3 scans after the first observation of ca
+  const auto* cell = map.getGrid().createConstAccessor().value(ca);
+  ASSERT_NE(cell, nullptr);
+  std::cout << "[ info ] log-odds after two hits three scans apart: " << cell->probability_log << " (two hits = " << 2 * opts.prob_hit_log << ")" << std::endl;
+  EXPECT_EQ(cell->probability_log, 2 * opts.prob_hit_log);
 }
