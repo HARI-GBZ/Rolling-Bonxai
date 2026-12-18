@@ -572,6 +572,32 @@ public:
 
     void updateFreeCellsPreRayTrace();
 
+    // ------------------------------------------------------------------------
+    // Scan interface used by the rolling map (endpoints first, rays afterwards)
+    // ------------------------------------------------------------------------
+
+    /// Miss at a clipped endpoint voxel. Like addMissPoint(), but the voxel is queued only the first time
+    /// it is touched in this scan, so every distinct endpoint voxel is ray traced once.
+    void addMissEndpoint(const CoordT& coord);
+
+    /// Free-space update of one voxel on a ray: at most one miss per voxel and scan. Not buffered, not counted.
+    inline void addFreeVoxel(const CoordT& coord) {
+        if (!accessor_.has_value()) { ensureAccessorValid(); }
+        Occupancy::CellOcc* cell = accessor_->value(coord, true);
+        if (cell->update_id != update_count_) {
+            cell->probability_log = std::max(cell->probability_log + options_.prob_miss_log,
+                                             options_.clamp_min_log);
+            cell->update_id = update_count_;
+        }
+    }
+
+    /// Distinct voxels that received a hit / a clipped-miss endpoint in the current scan (ray targets).
+    [[nodiscard]] const std::vector<CoordT>& pendingHitCoords() const noexcept { return hit_coords_; }
+    [[nodiscard]] const std::vector<CoordT>& pendingMissCoords() const noexcept { return miss_coords_; }
+
+    /// End the scan: forget the queued endpoints and start a new update cycle (also when only rays touched this map).
+    void commitScan();
+
 private:
     // ========================================================================
     // Internal Methods

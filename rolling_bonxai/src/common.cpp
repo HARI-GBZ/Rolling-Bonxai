@@ -138,7 +138,8 @@ bool ManagedChunk::isDirty() const {
 }
 
 void ManagedChunk::markDirty() {
-    is_dirty_.store(true);
+    // only the mapping thread writes this flag, so a relaxed read first avoids a locked store per call
+    if (!is_dirty_.load(std::memory_order_relaxed)) { is_dirty_.store(true); }
 }
 
 void ManagedChunk::markClean() {
