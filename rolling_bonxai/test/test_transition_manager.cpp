@@ -308,16 +308,29 @@ TEST_F(TransitionManagerTest, EdgeTransitionAsymmetricPenetration) {
     auto ctx1 = makeContext(0.0, 0.0, 0.0);
     tm_->shouldTriggerTransition(ctx1);
     
-    // Asymmetric penetration: x=7.5m (2.5m), y=5.5m (0.5m)
+    // Asymmetric penetration: x=7.5m (2.5m deep), y=5.5m (0.5m deep)
     auto ctx2 = makeContext(7.5, 5.5, 0.0);
     bool triggered = tm_->shouldTriggerTransition(ctx2);
     
-    // Should NOT trigger (minimum penetration is 0.5m < 2m)
-    EXPECT_FALSE(triggered);
-    EXPECT_EQ(tm_->getRefTransitionState(), TransitionState::HYSTERESIS_NEXT);
-    
-    ChunkCoord expected(0, 0, 0);
+    // x is deeper than the 2m zone, so the reference follows on x only; y stays until it is deep enough.
+    // (Waiting for both axes left the window behind a robot driving along x next to a y face.)
+    EXPECT_TRUE(triggered);
+    ChunkCoord expected(1, 0, 0);
     EXPECT_EQ(tm_->getRefChunkCoord(), expected);
+
+    // y gets deep enough later
+    auto ctx3 = makeContext(7.5, 7.5, 0.0);
+    EXPECT_TRUE(tm_->shouldTriggerTransition(ctx3));
+    EXPECT_EQ(tm_->getRefChunkCoord(), ChunkCoord(1, 1, 0));
+}
+
+TEST_F(TransitionManagerTest, SlowAxisDoesNotHoldBackTheOthers) {
+    auto ctx1 = makeContext(0.0, 0.0, 0.0);
+    tm_->shouldTriggerTransition(ctx1);
+    // z creeps 0.5 m over its face while x and y drive on; x and y must still move the reference
+    auto ctx2 = makeContext(7.5, 7.5, 5.5);
+    EXPECT_TRUE(tm_->shouldTriggerTransition(ctx2));
+    EXPECT_EQ(tm_->getRefChunkCoord(), ChunkCoord(1, 1, 0));
 }
 
 TEST_F(TransitionManagerTest, CornerTransition3D) {
