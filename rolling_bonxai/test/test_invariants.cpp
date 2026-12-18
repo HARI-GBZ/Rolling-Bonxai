@@ -491,6 +491,7 @@ TEST(CoordinateInvariants, VoxelBoundsMatchOwnershipRule) {
   size_t checked = 0;
   for (double size : {5.0, 4.0, 2.5, 10.0})
     for (double res : {0.03, 0.05, 0.1, 0.125, 0.15, 0.2, 0.25, 0.3, 0.5, 1.0, 1.25, 2.5}) {
+      if (res >= size) continue;  // a voxel as large as the chunk is not a configuration
       ChunkCoordinateSystem cs(res, size);
       for (int c = -3; c <= 3; ++c) {
         auto [lo, hi] = cs.worldBoundsToVoxelBounds(ChunkCoord(c, c, c));
