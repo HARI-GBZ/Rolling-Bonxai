@@ -52,7 +52,7 @@ struct OccupancyOptions {
  * preventing multiple updates to the same cell in one batch.
  */
 struct CellOcc {
-    int32_t update_id{4};                   ///< Update cycle ID (cycles: 1→2→3→1...)
+    int32_t update_id{4};                   ///< Id of the last update (scan counter; 4 = never updated)
     int32_t probability_log{28};            ///< Occupancy log-odds (default: unknown)
     
     CellOcc();
@@ -618,7 +618,7 @@ private:
     Occupancy::OccupancyOptions options_;
     
     // State
-    uint8_t update_count_{1};                   ///< Update cycle (1→2→3→1...)
+    int32_t update_count_{1};                   ///< Id of the current update (1,2,3,5,6,... counts up, 4 is "never")
     std::vector<CoordT> hit_coords_;            ///< Accumulated hit coordinates
     std::vector<CoordT> miss_coords_;           ///< Accumulated miss coordinates
     
