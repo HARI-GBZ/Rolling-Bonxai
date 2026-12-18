@@ -64,10 +64,29 @@ bool TransitionManager::shouldTriggerTransition(const TransitionManagerContext& 
     // Determine if robot is in same chunk as reference or has moved to neighbor
     bool in_same_chunk = (current_chunk_coord == reference_chunk_coord_);
 
-    // Compute new state based on position
-    TransitionState new_state = in_same_chunk 
-        ? computeStateIfSameChunk(context, current_chunk_coord)
-        : computeStateIfNextChunk(context, current_chunk_coord);
+    // Compute new state based on position. A neighbouring chunk is judged one axis at a time: an axis moves the
+    // reference as soon as the robot is deeper than the hysteresis zone on THAT axis. (Requiring depth on all
+    // differing axes at once stalls the window when one axis creeps, e.g. a slope across a z face while driving
+    // along x and y: the reference stayed behind and the window no longer covered the sensor range.)
+    ChunkCoord next_ref = reference_chunk_coord_;
+    TransitionState new_state;
+    if (in_same_chunk) {
+        new_state = computeStateIfSameChunk(context, current_chunk_coord);
+    } else {
+        const double zone = csys_.getChunkSize() * hyst_ratio_;
+        const ChunkCoord diff = current_chunk_coord - reference_chunk_coord_;
+        new_state = TransitionState::HYSTERESIS_NEXT;
+        for (int axis = 0; axis < 3; ++axis) {
+            const int32_t d = axis == 0 ? diff.x : axis == 1 ? diff.y : diff.z;
+            if (d == 0) { continue; }
+            ChunkCoord one_axis = reference_chunk_coord_;
+            (axis == 0 ? one_axis.x : axis == 1 ? one_axis.y : one_axis.z) += d;
+            if (calculateBoundaryPenetration(context, reference_chunk_coord_, one_axis) >= zone) {
+                (axis == 0 ? next_ref.x : axis == 1 ? next_ref.y : next_ref.z) += d;
+                new_state = TransitionState::STABLE_NEXT;
+            }
+        }
+    }
 
     // Sanity check: should never go back to UNINITIALIZED
     if (new_state == TransitionState::UNINITIALIZED) {
@@ -96,7 +115,7 @@ bool TransitionManager::shouldTriggerTransition(const TransitionManagerContext& 
         
         // Update chunk tracking
         setPrevChunkCoord(reference_chunk_coord_);
-        setRefChunkCoord(current_chunk_coord);
+        setRefChunkCoord(next_ref);
 
         // Reset state to STABLE_SOURCE in the new chunk
         setPrevTransitionState(reference_t_state_);
