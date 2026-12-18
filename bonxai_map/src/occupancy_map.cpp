@@ -1,3 +1,4 @@
+#include <limits>
 #include "bonxai_map/occupancy_map.hpp"
 
 namespace Bonxai {
@@ -441,10 +442,15 @@ void OccupancyMap::updateFreeCellsPreRayTrace() {
 void OccupancyMap::incrementUpdateCount() noexcept {
     // The id must differ from the id of every earlier update that can still be stored in a cell. With only
     // three ids (1,2,3) a cell updated three scans ago carries the current id and its update was skipped.
-    // Counting up (skipping 4 = "never") makes a clash impossible short of 2^31 scans.
+    // Counting up (skipping 4 = "never") makes a clash impossible until the counter runs out. Then every cell
+    // is marked "never updated" before the ids start again at 1, so an old id cannot match a new one either.
+    if (update_count_ == std::numeric_limits<int32_t>::max()) {
+        grid_.forEachCell([](Occupancy::CellOcc& cell, const CoordT&) { cell.update_id = 4; });
+        update_count_ = 1;
+        return;
+    }
     ++update_count_;
     if (update_count_ == 4) { ++update_count_; }
-    if (update_count_ < 1) { update_count_ = 1; }
 }
 
 // ============================================================================
