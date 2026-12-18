@@ -164,6 +164,9 @@ inline VoxelGrid<DataT> Deserialize(std::istream& input, HeaderInfo info) {
   uint32_t root_count = Read<uint32_t>(input);
 
   for (size_t root_index = 0; root_index < root_count; root_index++) {
+    if (!input) {
+      throw std::runtime_error("Unexpected end of data (truncated file?)");
+    }
     CoordT root_coord;
     root_coord.x = Read<int32_t>(input);
     root_coord.y = Read<int32_t>(input);
@@ -183,6 +186,9 @@ inline VoxelGrid<DataT> Deserialize(std::istream& input, HeaderInfo info) {
     }
     for (auto inner = inner_grid.mask().beginOn(); inner; ++inner) {
       auto& leaf_grid = inner_grid.cell(*inner);
+      if (!input) {
+        throw std::runtime_error("Unexpected end of data (truncated file?)");
+      }
       leaf_grid = grid.allocateLeafGrid();
 
       for (size_t w = 0; w < leaf_grid->mask().wordCount(); w++) {

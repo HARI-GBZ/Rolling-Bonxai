@@ -35,13 +35,29 @@ bool FileStorageBackend::save(const ChunkCoord& coord,
         }
         
         // Save grid to .chunk file
+        // Write next to the final name and rename, so a crash or a concurrent load never sees a partly written
+        // .chunk and a failed write leaves the previous version intact.
         auto chunk_path = getChunkPath(coord);
-        std::ofstream chunk_file(chunk_path, std::ios::binary);
-        if (!chunk_file.is_open()) {
-            return false;  // Failed to open chunk file
+        auto tmp_path = chunk_path;
+        tmp_path += ".tmp";
+        {
+            std::ofstream chunk_file(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!chunk_file.is_open()) {
+                return false;  // Failed to open chunk file
+            }
+            Bonxai::Serialize(chunk_file, grid);
+            chunk_file.flush();
+            if (!chunk_file) {
+                chunk_file.close();
+                std::filesystem::remove(tmp_path, ec);
+                return false;  // disk full or I/O error
+            }
         }
-        Bonxai::Serialize(chunk_file, grid);
-        chunk_file.close();
+        std::filesystem::rename(tmp_path, chunk_path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
         
         // Update timestamp
         auto timestamp_opt = loadTimestamp(coord);
@@ -87,7 +103,11 @@ FileStorageBackend::load(const ChunkCoord& coord) {
         
         // Deserialize the grid
         auto grid = Bonxai::Deserialize<Bonxai::Occupancy::CellOcc>(chunk_file, header_info);
-        
+
+        // The whole file must have been consumed without a short read, else it is truncated or damaged
+        if (chunk_file.fail() || chunk_file.peek() != std::char_traits<char>::eof()) {
+            throw std::runtime_error("chunk file is truncated or has trailing data");
+        }
         chunk_file.close();
         
         // Update timestamp (accessed time and count)
@@ -98,6 +118,12 @@ FileStorageBackend::load(const ChunkCoord& coord) {
         return std::make_unique<Bonxai::VoxelGrid<Bonxai::Occupancy::CellOcc>>(std::move(grid));
         
     } catch (const std::exception&) {
+        // Damaged file: keep it for inspection instead of letting the next save overwrite it with an empty chunk
+        std::error_code ec;
+        auto bad = getChunkPath(coord);
+        auto moved = bad;
+        moved += ".corrupt";
+        std::filesystem::rename(bad, moved, ec);
         return nullptr;  // Deserialization or I/O error
     }
 }
