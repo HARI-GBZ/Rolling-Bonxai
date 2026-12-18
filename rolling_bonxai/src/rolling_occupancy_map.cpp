@@ -142,10 +142,19 @@ void RollingOccupancyMap::updateOccupancy(const std::vector<Vector3D>& points,
     // Touched chunks
     std::unordered_set<ChunkCoord, ChunkCoordHash> touched_chunks;
 
+    // Endpoint voxels that were dispatched; their rays are traced after all endpoints are updated,
+    // so a ray of an earlier point cannot block the hit of a later point (plain Bonxai order)
+    std::vector<CoordT> ray_ends;
+    ray_ends.reserve(points.size());
+
     for (const auto& point : points) {
         // ----------------------------------------------------------------
         // Step 1: Classify hit vs miss
         // ----------------------------------------------------------------
+        if (!point.allFinite()) {
+            ++dropped_points_;
+            continue;
+        }
         
         // Vector from source to the point
         Vector3D source2pointvec = point - source;
@@ -192,7 +201,10 @@ void RollingOccupancyMap::updateOccupancy(const std::vector<Vector3D>& points,
             endpoint_mutable_map->addMissPoint(endpoint_vox_coord);
         }
         touched_chunks.insert(endpoint_chunk_coord);
+        ray_ends.push_back(endpoint_vox_coord);
+    }
 
+    for (const auto& endpoint_vox_coord : ray_ends) {
         // ----------------------------------------------------------------
         // Step 3: Raytrace source → endpoint, dispatch intermediates
         // ----------------------------------------------------------------
