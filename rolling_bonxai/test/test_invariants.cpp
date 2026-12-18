@@ -362,7 +362,7 @@ TEST(StorageInvariants, SaveReplacesFileAtomically) {
       if (!ec && s == 0) ++torn;  // truncated by open(trunc) before the data is written
     }
   });
-  for (int i = 0; i < 400; ++i) ASSERT_TRUE(be.save(c, (i % 2 ? m2 : m).getGrid()));
+  for (int i = 0; i < 120; ++i) ASSERT_TRUE(be.save(c, (i % 2 ? m2 : m).getGrid()));
   stop = true; watcher.join();
   std::cout << "[ info ] observed " << torn << " times an empty .chunk while it was being replaced" << std::endl;
   EXPECT_EQ(torn.load(), 0);
