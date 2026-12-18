@@ -130,10 +130,14 @@ AsyncChunkManager::saveAsync(const ChunkCoord& coord,
     // Increment in-flight counter before enqueue so waitForPendingSaves
     // never sees a transient state where the queue is empty but work is pending
     inflight_saves_.fetch_add(1, std::memory_order_acq_rel);
-    { std::lock_guard<std::mutex> lock(saving_mutex_); ++saving_[coord]; }
-
     // The request packet
     SaveRequest request;
+    {
+        std::lock_guard<std::mutex> lock(saving_mutex_);
+        ++saving_[coord];
+        request.seq = ++save_seq_;
+        newest_save_[coord] = request.seq;
+    }
     request.coord = coord;
     request.griduptr = std::make_unique<Bonxai::VoxelGrid<Bonxai::Occupancy::CellOcc>>(std::move(grid));
     request.promise = promise;
@@ -213,46 +217,36 @@ void AsyncChunkManager::loadWorkerLoop()
 
         LoadRequest& request = request_opt.value();
 
-        std::unique_ptr<Bonxai::VoxelGrid<Bonxai::Occupancy::CellOcc>> grid_ptr {nullptr};
-        if (config_.enable_io) {
-            // a save of this chunk that is still queued or running must land before we read the file
-            std::unique_lock<std::mutex> saving_lock(saving_mutex_);
-            saving_cv_.wait(saving_lock, [&] { return stop_.load() || saving_.find(request.coord) == saving_.end(); });
-            saving_lock.unlock();
-            try {
+        // The promise is set exactly once: the map, or the exception of the load or of a factory.
+        try {
+            std::unique_ptr<Bonxai::VoxelGrid<Bonxai::Occupancy::CellOcc>> grid_ptr {nullptr};
+            if (config_.enable_io) {
+                // a save of this chunk that is still queued or running must land before we read the file
+                std::unique_lock<std::mutex> saving_lock(saving_mutex_);
+                saving_cv_.wait(saving_lock, [&] { return stop_.load() || saving_.find(request.coord) == saving_.end(); });
+                saving_lock.unlock();
                 grid_ptr = backend_->load(request.coord);
-            } 
-            catch (const std::exception& e) {
-                // Load failed — propagate exception through promise
-                try {
-                    request.promise->set_exception(std::current_exception());
-                } catch (...) {/*Promise already satisfied (shouldn't happen, but be defensive)*/}
-                stats_.loads_failed.fetch_add(1, std::memory_order_relaxed);
-
-                std::ostringstream oss;
-                oss << "[AsyncChunkManager] Load failed for coord ("
-                    << request.coord.x << ", " << request.coord.y << ", " << request.coord.z 
-                    << "): " << e.what();
-                std::cerr << oss.str() << std::endl;
             }
-        }
-        
-        // result to store
-        std::unique_ptr<Bonxai::OccupancyMap> result;
-        if (grid_ptr) {
-            // Chunk existed on disk — construct OccupancyMap from deserialized VoxelGrid
-            auto options = request.options_factory();
-            result = std::make_unique<Bonxai::OccupancyMap>(
-                options, std::move(*grid_ptr)
-            );
-        }
-        else {
-            result = request.map_factory();
-        }
 
-        // Fulfill promise
-        request.promise->set_value(std::move(result));
-        stats_.loads_completed.fetch_add(1, std::memory_order_relaxed);
+            std::unique_ptr<Bonxai::OccupancyMap> result;
+            if (grid_ptr) {
+                // Chunk existed on disk — construct OccupancyMap from deserialized VoxelGrid
+                result = std::make_unique<Bonxai::OccupancyMap>(request.options_factory(), std::move(*grid_ptr));
+            } else {
+                result = request.map_factory();
+            }
+            request.promise->set_value(std::move(result));
+            stats_.loads_completed.fetch_add(1, std::memory_order_relaxed);
+        } catch (const std::exception& e) {
+            request.promise->set_exception(std::current_exception());
+            stats_.loads_failed.fetch_add(1, std::memory_order_relaxed);
+
+            std::ostringstream oss;
+            oss << "[AsyncChunkManager] Load failed for coord ("
+                << request.coord.x << ", " << request.coord.y << ", " << request.coord.z 
+                << "): " << e.what();
+            std::cerr << oss.str() << std::endl;
+        }
 
         // Remove from pending_loads_ regardless of success/failure
         removePendingLoad(request.coord);
@@ -270,9 +264,19 @@ void AsyncChunkManager::saveWorkerLoop()
 
         SaveRequest& request = request_opt.value();
 
+        // Wait while another thread writes this chunk. A save that a newer queued save of the same chunk
+        // replaces is not written (that one will be); its promise still reports success.
+        bool superseded = false;
+        {
+            std::unique_lock<std::mutex> lock(saving_mutex_);
+            saving_cv_.wait(lock, [&] { return writing_.count(request.coord) == 0; });
+            superseded = newest_save_[request.coord] != request.seq;
+            if (!superseded) { writing_.insert(request.coord); }
+        }
+
         try {
             
-            bool success = config_.enable_io ? backend_->save(request.coord, *request.griduptr) : true;
+            bool success = (config_.enable_io && !superseded) ? backend_->save(request.coord, *request.griduptr) : true;
             request.promise->set_value(success);
 
             if (success) {
@@ -301,6 +305,11 @@ void AsyncChunkManager::saveWorkerLoop()
             std::cerr << oss.str() << std::endl;
         }
 
+        if (!superseded) {
+            std::lock_guard<std::mutex> lock(saving_mutex_);
+            writing_.erase(request.coord);
+        }
+
         // Decrement in-flight counter and notify waitForPendingSaves and loads waiting for this chunk.
         // The counter changes under the mutex the waiters use, so a notify cannot fall between their check and their wait.
         { std::lock_guard<std::mutex> lock(saves_done_mutex_); inflight_saves_.fetch_sub(1, std::memory_order_acq_rel); }
@@ -314,7 +323,10 @@ void AsyncChunkManager::finishSaving(const ChunkCoord& coord)
     {
         std::lock_guard<std::mutex> lock(saving_mutex_);
         auto it = saving_.find(coord);
-        if (it != saving_.end() && --it->second == 0) { saving_.erase(it); }
+        if (it != saving_.end() && --it->second == 0) {
+            saving_.erase(it);
+            newest_save_.erase(coord);
+        }
     }
     saving_cv_.notify_all();
 }
