@@ -285,6 +285,7 @@ private:
      * 
      * @param coord Chunk coordinate to remove
      */
+    void finishSaving(const ChunkCoord& coord);
     void removePendingLoad(const ChunkCoord& coord);
 
 
@@ -319,6 +320,12 @@ private:
 
     /// In-flight save counter (for waitForPendingSaves)
     std::atomic<size_t> inflight_saves_{0};
+
+    /// Chunks with a save queued or running (count per chunk). A load of such a chunk waits for it,
+    /// so a chunk that is evicted and wanted again never comes back from an old or half written file.
+    std::mutex saving_mutex_;
+    std::condition_variable saving_cv_;
+    std::unordered_map<ChunkCoord, int, ChunkCoordHash> saving_;
     std::mutex saves_done_mutex_;
     std::condition_variable saves_done_cv_;
 
