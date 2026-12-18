@@ -482,3 +482,26 @@ TEST_P(ReachRule, NoEndpointDroppedWhileDriving) {
 }
 INSTANTIATE_TEST_SUITE_P(Dir, ReachRule, ::testing::Combine(::testing::Values(2, 3),
     ::testing::Values(std::array<double, 3>{1, 0, 0}, std::array<double, 3>{-1, 0.3, 0}, std::array<double, 3>{1, 1, 0.5}, std::array<double, 3>{0, 0, -1})));
+
+// ---------------------------------------------------------------------------------------------
+// I11: the voxel bounds of a chunk are exactly the voxels that the ownership rule assigns to it
+// (property over resolutions that do and do not divide the chunk size, and several chunk sizes).
+// ---------------------------------------------------------------------------------------------
+TEST(CoordinateInvariants, VoxelBoundsMatchOwnershipRule) {
+  size_t checked = 0;
+  for (double size : {5.0, 4.0, 2.5, 10.0})
+    for (double res : {0.03, 0.05, 0.1, 0.125, 0.15, 0.2, 0.25, 0.3, 0.5, 1.0, 1.25, 2.5}) {
+      ChunkCoordinateSystem cs(res, size);
+      for (int c = -3; c <= 3; ++c) {
+        auto [lo, hi] = cs.worldBoundsToVoxelBounds(ChunkCoord(c, c, c));
+        ASSERT_LT(lo.x, hi.x);
+        for (int v = lo.x - 3; v <= hi.x + 3; ++v) {
+          const bool inside = v >= lo.x && v < hi.x;
+          const bool owned = cs.voxelToChunkCoordinate(Bonxai::CoordT{v, v, v}) == ChunkCoord(c, c, c);
+          ASSERT_EQ(inside, owned) << "res " << res << " size " << size << " chunk " << c << " voxel " << v;
+          ++checked;
+        }
+      }
+    }
+  std::cout << "[ info ] " << checked << " voxel/chunk pairs checked" << std::endl;
+}
