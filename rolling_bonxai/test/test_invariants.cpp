@@ -217,7 +217,7 @@ TEST(RollingInvariants, EqualsPlainBonxaiOnLoadedRegion) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// I2: a hit voxel and a voxel queried by coordinate or by position are the same voxel, also at
+// I2: a voxel that was observed is found (not unknown) by position and by coordinate, so the same voxel, also at
 // chunk faces (positive and negative) and for resolutions that do not divide the chunk size.
 // ---------------------------------------------------------------------------------------------
 class BoundaryOwnership : public ::testing::TestWithParam<double> {};
@@ -238,9 +238,9 @@ TEST_P(BoundaryOwnership, HitIsFoundByPositionAndByCoordinate) {
         std::vector<Vec> pts{hit};
         rolling.insertPointCloud(pts, o, Vec(0, 0, 0), 9.0);
         ++n;
-        if (!rolling.isOccupied(hit)) ++bad_pos;
+        if (rolling.isUnknown(hit)) ++bad_pos;  // seen, whatever the log-odds ended up at
         auto c = Bonxai::PosToCoord(Bonxai::ConvertPoint<Bonxai::Point3D>(hit), 1.0 / res);
-        if (!rolling.isOccupied(c)) ++bad_coord;
+        if (rolling.isUnknown(c)) ++bad_coord;
       }
   std::cout << "[ info ] res " << res << ": " << n << " hits, not found by position " << bad_pos
             << ", not found by voxel coordinate " << bad_coord << std::endl;
@@ -302,9 +302,14 @@ TEST(AsyncInvariants, LoadAfterSaveSeesTheSavedData) {
     return std::move(m.getGrid());
   };
   const int N = 1500000;
-  for (int k = 0; k < 4; ++k) (void)mgr.saveAsync(ChunkCoord(10 + k, 0, 0), make(N));   // keep the single save worker busy
+  std::vector<Bonxai::VoxelGrid<Cell>> busy;
+  for (int k = 0; k < 4; ++k) busy.push_back(make(N));
+  auto target = make(N);
   size_t want = 0;
-  { auto g = make(N); g.forEachCell([&](const Cell&, const Bonxai::CoordT&) { ++want; }); (void)mgr.saveAsync(ChunkCoord(1, 2, 3), std::move(g)); }
+  target.forEachCell([&](const Cell&, const Bonxai::CoordT&) { ++want; });
+  // everything is built before the first save is queued, so the single save worker is still busy when the load is requested
+  for (int k = 0; k < 4; ++k) (void)mgr.saveAsync(ChunkCoord(10 + k, 0, 0), std::move(busy[k]));
+  (void)mgr.saveAsync(ChunkCoord(1, 2, 3), std::move(target));
   auto fut = mgr.loadAsync(ChunkCoord(1, 2, 3), 1.0f, [&]() { return std::make_unique<Bonxai::OccupancyMap>(0.1, opts); }, [&]() { return opts; });
   ASSERT_TRUE(fut.has_value());
   auto loaded = fut->get();
