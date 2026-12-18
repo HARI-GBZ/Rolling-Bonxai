@@ -445,6 +445,48 @@ TEST(PlainInvariants, ObservationThreeScansLaterIsNotSkipped) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// I10: with every load finished, a robot driving in a straight line (also diagonally and uphill) loses no endpoint
+// as long as the reach rule (radius - hysteresis) * chunk_size >= max_range holds. Isolates the window geometry from load latency.
+// ---------------------------------------------------------------------------------------------
+class ReachRule : public ::testing::TestWithParam<std::tuple<int, std::array<double, 3>>> {};
+TEST_P(ReachRule, NoEndpointDroppedWhileDriving) {
+  const int radius = std::get<0>(GetParam());
+  const auto dir_v = std::get<1>(GetParam());
+  auto dir = tmpdir("reach");
+  auto p = params(dir);
+  p.nb_radius = radius;  // 2: (2 - 0.2) * 5 = 9 m, exactly the sensor range (the default); 3: 14 m, slack
+  auto logger = std::make_shared<NullLogger>();
+  {  // the map's destructor finishes its saves before the folder is removed
+  RollingOccupancyMap m(p, logger);
+  Vec o(0, 0, 0);
+  ASSERT_TRUE(waitLoaded(m, o, (2 * radius + 1) * (2 * radius + 1) * (2 * radius + 1)));
+  Scene sc;
+  std::mt19937 rng(7);
+  std::normal_distribution<double> g(0, 1);
+  uint64_t before = m.dropped_points_;
+  size_t worst = 0; size_t steps = 0;
+  const Vec step = Vec(dir_v[0], dir_v[1], dir_v[2]).normalized() * 0.25;
+  const Vec vel = step * 4.0;
+  for (int i = 0; i < 400; ++i) {
+    o += step;
+    // loads issued by this step finish, then the scan is inserted: only geometry can lose points now
+    m.insertPointCloud(std::vector<Vec>{}, o, vel, 9.0);
+    for (int w = 0; w < 400 && !m.pending_loads_.empty(); ++w) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); m.insertPointCloud(std::vector<Vec>{}, o, vel, 9.0); }
+    std::vector<Vec> pts;
+    for (int k = 0; k < 600; ++k) { Vec d(g(rng), g(rng), g(rng)); d.normalize(); pts.push_back(o + d * (k % 2 ? 8.9 : 12.0)); }
+    uint64_t b = m.dropped_points_;
+    m.insertPointCloud(pts, o, vel, 9.0);
+    size_t lost = m.dropped_points_ - b; worst = std::max(worst, lost); steps += lost > 0;
+  }
+  std::cout << "[ info ] radius " << radius << " direction (" << dir_v[0] << "," << dir_v[1] << "," << dir_v[2] << "): steps with dropped endpoints " << steps << " of 400, worst " << worst << " of 600" << std::endl;
+  EXPECT_EQ(m.dropped_points_ - before, 0u);
+  }
+  fs::remove_all(dir);
+}
+INSTANTIATE_TEST_SUITE_P(Dir, ReachRule, ::testing::Combine(::testing::Values(2, 3),
+    ::testing::Values(std::array<double, 3>{1, 0, 0}, std::array<double, 3>{-1, 0.3, 0}, std::array<double, 3>{1, 1, 0.5}, std::array<double, 3>{0, 0, -1})));
+
+// ---------------------------------------------------------------------------------------------
 // I11: the voxel bounds of a chunk are exactly the voxels that the ownership rule assigns to it
 // (property over resolutions that do and do not divide the chunk size, and several chunk sizes).
 // ---------------------------------------------------------------------------------------------
@@ -466,6 +508,33 @@ TEST(CoordinateInvariants, VoxelBoundsMatchOwnershipRule) {
       }
     }
   std::cout << "[ info ] " << checked << " voxel/chunk pairs checked" << std::endl;
+}
+
+// ---------------------------------------------------------------------------------------------
+// I12: a configuration that cannot cover the sensor range is reported, not silently run.
+// ---------------------------------------------------------------------------------------------
+namespace {
+struct WarnLogger : Logger {
+  std::vector<std::string> warns;
+  void log_debug(const std::string&) override {}
+  void log_info(const std::string&) override {}
+  void log_warn(const std::string& s) override { warns.push_back(s); }
+  void log_error(const std::string&) override {}
+  void log_fatal(const std::string&) override {}
+};
+}  // namespace
+TEST(RollingInvariants, ReachRuleViolationIsWarned) {
+  for (auto [radius, expect_warn] : {std::pair{2, true}, std::pair{3, false}}) {
+    auto dir = tmpdir("warn");
+    auto p = params(dir);
+    p.nb_radius = radius;  // chunk 5, hysteresis 0.2, range 9: reach 9.0 (radius 2) / 14.0 (radius 3)
+    auto logger = std::make_shared<WarnLogger>();
+    { RollingOccupancyMap m(p, logger); }
+    bool warned = false;
+    for (auto& w : logger->warns) warned |= w.find("reach") != std::string::npos;
+    EXPECT_EQ(warned, expect_warn) << "radius " << radius;
+    fs::remove_all(dir);
+  }
 }
 
 // One chunk rule everywhere: chunk c is [c*s - s/2, c*s + s/2). On every face (and one ulp either side), the position is
