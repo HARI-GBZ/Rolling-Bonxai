@@ -1,3 +1,4 @@
+#include <cmath>
 #include "rolling_bonxai/rolling_occupancy_map.hpp"
 
 
@@ -111,6 +112,19 @@ void RollingOccupancyMap::buildFactories()
 // ============================================================================
 // Occupancy Update
 // ============================================================================
+
+bool RollingOccupancyMap::isUsableScanOrigin(const Vector3D& source, const Vector3D& velocity, double max_range) const
+{
+    // Every voxel index of the scan lies within |source| + max_range of the origin; keep it below 2^30
+    // so the voxel and chunk arithmetic (bounds, +1 neighbours) stays far from int32 overflow.
+    const double limit = std::ldexp(params_.map_params.resolution, 30);
+    if (source.allFinite() && velocity.allFinite() && std::isfinite(max_range) && max_range > 0.0 &&
+        source.cwiseAbs().maxCoeff() + max_range < limit) {
+        return true;
+    }
+    logger_->log_warn("[RollingBonxai]: scan skipped, unusable sensor origin, velocity or range");
+    return false;
+}
 
 void RollingOccupancyMap::updateOccupancy(const std::vector<Vector3D>& points,
                                           const Vector3D& source,

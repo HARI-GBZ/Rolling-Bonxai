@@ -147,6 +147,9 @@ public:
         // Convert source and velocity to Eigen::Vector3d
         const Vector3D source_eigen = Bonxai::ConvertPoint<Vector3D>(source);
         const Vector3D velocity_eigen = Bonxai::ConvertPoint<Vector3D>(source_lin_vel);
+        if (!isUsableScanOrigin(source_eigen, velocity_eigen, max_range)) {
+            return;
+        }
 
         // Convert all points to Eigen::Vector3d
         std::vector<Vector3D> points_eigen;
@@ -452,6 +455,12 @@ private:
      * @param source Sensor position in map frame
      * @param max_range Maximum valid sensor range (meters)
      */
+    /**
+     * @brief False (with a warning) if the scan must be skipped: a non-finite source, velocity or range,
+     * a range <= 0, or a source so far out that its voxel indices would overflow int32.
+     */
+    bool isUsableScanOrigin(const Vector3D& source, const Vector3D& velocity, double max_range) const;
+
     void updateOccupancy(const std::vector<Vector3D>& points,
                          const Vector3D& source,
                          double max_range);
