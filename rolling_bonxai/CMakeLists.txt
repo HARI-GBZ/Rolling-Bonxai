@@ -18,6 +18,7 @@ find_package(bonxai_core REQUIRED)
 find_package(bonxai_map REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(yaml-cpp REQUIRED)
+find_package(ZLIB REQUIRED)
 
 # ============================================================================
 # Create the library
@@ -51,6 +52,8 @@ target_link_libraries(${PROJECT_NAME}
     bonxai_core::bonxai_core
     bonxai_map::bonxai_map
     yaml-cpp
+  PRIVATE
+    ZLIB::ZLIB
 )
 
 # Export dependencies for downstream packages
@@ -125,6 +128,7 @@ if(BUILD_TESTING)
     bonxai_core::bonxai_core
     bonxai_map::bonxai_map
     yaml-cpp
+    ZLIB::ZLIB
   )
 
   ament_target_dependencies(${PROJECT_NAME}_testlib PUBLIC

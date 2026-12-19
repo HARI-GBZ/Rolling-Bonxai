@@ -157,6 +157,86 @@ TEST_F(FileStorageBackendTest, SaveAndLoadRoundTrip) {
     verifyGridsMatch(*original_grid, *loaded_grid);
 }
 
+namespace {
+using CellOcc = Bonxai::Occupancy::CellOcc;
+
+// 40 x 40 x 12 cells around zero, with the log-odds of a map: few different values
+Bonxai::VoxelGrid<CellOcc> mapLikeGrid() {
+    Bonxai::VoxelGrid<CellOcc> grid(0.1);
+    auto accessor = grid.createAccessor();
+    for (int x = -20; x < 20; ++x) {
+        for (int y = -20; y < 20; ++y) {
+            for (int z = -6; z < 6; ++z) {
+                CellOcc cell;
+                cell.update_id = 1000 + x;
+                cell.probability_log = z == -6 ? 3476098 : -405465 * (1 + (x * x + y) % 4);
+                accessor.setValue({x, y, z}, cell);
+            }
+        }
+    }
+    return grid;
+}
+}  // namespace
+
+TEST_F(FileStorageBackendTest, EveryLogOddsComesBackFromASmallFile) {
+    RollingBonxai::FileStorageBackend backend(test_dir_);
+    ASSERT_TRUE(backend.initStorageBackend());
+    const RollingBonxai::ChunkCoord coord{-1, 0, 2};
+    const auto grid = mapLikeGrid();
+    ASSERT_TRUE(backend.save(coord, grid));
+
+    const auto loaded = backend.load(coord);
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(loaded->activeCellsCount(), grid.activeCellsCount());
+    auto accessor = loaded->createConstAccessor();
+    grid.forEachCell([&](const CellOcc& cell, const Bonxai::CoordT& c) {
+        const CellOcc* other = accessor.value(c);
+        ASSERT_NE(other, nullptr);
+        EXPECT_EQ(other->probability_log, cell.probability_log);
+        EXPECT_EQ(other->update_id, CellOcc().update_id);  // "never updated": no scan is skipped
+    });
+    // 8 bytes per cell before
+    EXPECT_LT(fs::file_size(test_dir_ / "-1_0_2" / "-1_0_2.chunk"), grid.activeCellsCount());
+}
+
+TEST_F(FileStorageBackendTest, AChunkOfAnOlderVersionStillLoads) {
+    RollingBonxai::FileStorageBackend backend(test_dir_);
+    ASSERT_TRUE(backend.initStorageBackend());
+    const auto grid = mapLikeGrid();
+    fs::create_directories(test_dir_ / "3_4_5");
+    {
+        std::ofstream file(test_dir_ / "3_4_5" / "3_4_5.chunk", std::ios::binary);
+        Bonxai::Serialize(file, grid);  // whole cells, not compressed
+    }
+    const auto loaded = backend.load({3, 4, 5});
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(loaded->activeCellsCount(), grid.activeCellsCount());
+    auto accessor = loaded->createConstAccessor();
+    grid.forEachCell([&](const CellOcc& cell, const Bonxai::CoordT& c) {
+        const CellOcc* other = accessor.value(c);
+        ASSERT_NE(other, nullptr);
+        EXPECT_EQ(other->probability_log, cell.probability_log);
+    });
+}
+
+TEST_F(FileStorageBackendTest, AFileCutAtAnyLengthIsRejected) {
+    RollingBonxai::FileStorageBackend backend(test_dir_);
+    ASSERT_TRUE(backend.initStorageBackend());
+    const RollingBonxai::ChunkCoord coord{0, 0, 0};
+    ASSERT_TRUE(backend.save(coord, *createTestGrid()));
+    const auto path = test_dir_ / "0_0_0" / "0_0_0.chunk";
+    std::ifstream in(path, std::ios::binary);
+    const std::string whole((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    ASSERT_GT(whole.size(), 20u);
+    for (size_t size = 0; size < whole.size(); ++size) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc).write(whole.data(), size);
+        EXPECT_EQ(backend.load(coord), nullptr) << "cut to " << size << " of " << whole.size();
+    }
+    std::ofstream(path, std::ios::binary | std::ios::trunc).write(whole.data(), whole.size());
+    EXPECT_NE(backend.load(coord), nullptr);
+}
+
 TEST_F(FileStorageBackendTest, LoadNonExistentChunkReturnsNullptr) {
     RollingBonxai::FileStorageBackend backend(test_dir_);
     ASSERT_TRUE(backend.initStorageBackend());

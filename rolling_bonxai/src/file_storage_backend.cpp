@@ -2,11 +2,48 @@
 #include <sstream>
 #include <iomanip>
 #include <stdexcept>
+#include <zlib.h>
 
 
 
 namespace RollingBonxai 
 {
+
+namespace {
+
+using CellOcc = Bonxai::Occupancy::CellOcc;
+
+/// The whole content of a chunk file. gzread() also reads a file that is not compressed, so the
+/// chunks of older versions still load. Throws if the file is truncated or damaged.
+std::string readChunkFile(const std::filesystem::path& path) {
+    gzFile file = gzopen(path.c_str(), "rb");
+    if (!file) {
+        throw std::runtime_error("cannot open chunk file");
+    }
+    std::string content;
+    char buffer[1 << 16];
+    int n = 0;
+    while ((n = gzread(file, buffer, sizeof(buffer))) > 0) {
+        content.append(buffer, static_cast<size_t>(n));
+    }
+    const int status = gzclose_r(file);  // Z_BUF_ERROR: the file ends in the middle of the stream
+    if (n < 0 || status != Z_OK) {
+        throw std::runtime_error("chunk file is truncated or damaged");
+    }
+    return content;
+}
+
+bool writeChunkFile(const std::filesystem::path& path, const std::string& content) {
+    gzFile file = gzopen(path.c_str(), "wb1");  // level 1: most cells hold one of few values
+    if (!file) {
+        return false;
+    }
+    // gzfwrite, not gzwrite: the size of a chunk may not fit an unsigned int
+    const bool written = gzfwrite(content.data(), 1, content.size(), file) == content.size();
+    return gzclose_w(file) == Z_OK && written;
+}
+
+}  // namespace
 
 // ============================================================================
 // FileStorageBackend Implementation
@@ -40,18 +77,18 @@ bool FileStorageBackend::save(const ChunkCoord& coord,
         auto chunk_path = getChunkPath(coord);
         auto tmp_path = chunk_path;
         tmp_path += ".tmp";
-        {
-            std::ofstream chunk_file(tmp_path, std::ios::binary | std::ios::trunc);
-            if (!chunk_file.is_open()) {
-                return false;  // Failed to open chunk file
-            }
-            Bonxai::Serialize(chunk_file, grid);
-            chunk_file.flush();
-            if (!chunk_file) {
-                chunk_file.close();
-                std::filesystem::remove(tmp_path, ec);
-                return false;  // disk full or I/O error
-            }
+        // Only the log-odds: the update id of a cell has no meaning once the scan is over, and it is
+        // reset on load.
+        Bonxai::VoxelGrid<int32_t> log_odds(grid.voxelSize(), grid.innetBits(), grid.leafBits());
+        auto accessor = log_odds.createAccessor();
+        grid.forEachCell([&accessor](const CellOcc& cell, const Bonxai::CoordT& coord) {
+            accessor.setValue(coord, cell.probability_log);
+        });
+        std::ostringstream content;
+        Bonxai::Serialize(content, log_odds);
+        if (!writeChunkFile(tmp_path, content.str())) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;  // cannot create the file, disk full or I/O error
         }
         std::filesystem::rename(tmp_path, chunk_path, ec);
         if (ec) {
@@ -90,32 +127,36 @@ FileStorageBackend::load(const ChunkCoord& coord) {
         }
         
         // Load and deserialize chunk
-        std::ifstream chunk_file(chunk_path, std::ios::binary);
-        if (!chunk_file.is_open()) {
-            return nullptr;  // Failed to open chunk file
-        }
-        
-        // Read header to get grid info
+        std::istringstream content(readChunkFile(chunk_path));
         std::string header_line;
-        std::getline(chunk_file, header_line);
-        
-        auto header_info = Bonxai::GetHeaderInfo(header_line);
-        
-        // Deserialize the grid
-        auto grid = Bonxai::Deserialize<Bonxai::Occupancy::CellOcc>(chunk_file, header_info);
+        std::getline(content, header_line);
+        const auto header_info = Bonxai::GetHeaderInfo(header_line);
 
-        // The whole file must have been consumed without a short read, else it is truncated or damaged
-        if (chunk_file.fail() || chunk_file.peek() != std::char_traits<char>::eof()) {
+        std::unique_ptr<Bonxai::VoxelGrid<CellOcc>> grid;
+        if (header_info.type_name == Bonxai::details::demangle(typeid(int32_t).name())) {
+            auto log_odds = Bonxai::Deserialize<int32_t>(content, header_info);
+            grid = std::make_unique<Bonxai::VoxelGrid<CellOcc>>(
+                header_info.resolution, header_info.inner_bits, header_info.leaf_bits);
+            auto accessor = grid->createAccessor();
+            log_odds.forEachCell([&accessor](const int32_t& value, const Bonxai::CoordT& coord) {
+                CellOcc cell;
+                cell.probability_log = value;
+                accessor.setValue(coord, cell);
+            });
+        } else {  // written by an older version: whole cells
+            grid = std::make_unique<Bonxai::VoxelGrid<CellOcc>>(
+                Bonxai::Deserialize<CellOcc>(content, header_info));
+        }
+
+        // The whole content must have been consumed without a short read, else it is truncated or damaged
+        if (content.fail() || content.peek() != std::char_traits<char>::eof()) {
             throw std::runtime_error("chunk file is truncated or has trailing data");
         }
-        chunk_file.close();
-        
+
         // Update timestamp (accessed time and count)
         [[maybe_unused]] bool update_access_ok = updateAccessTime(coord);
 
-        // 
-        
-        return std::make_unique<Bonxai::VoxelGrid<Bonxai::Occupancy::CellOcc>>(std::move(grid));
+        return grid;
         
     } catch (const std::exception&) {
         // Damaged file: keep it for inspection instead of letting the next save overwrite it with an empty chunk
