@@ -397,7 +397,7 @@ TEST(Rolling, ThrowingScanLeavesNoMarks)
     auto pa = params(da.path);
     int calls = 0;
     bool armed = true;
-    pa.scan_fault = [&](int p) {
+    pa.testing.scan_fault = [&](int p) {
       if (armed && p == pass && ++calls == 50) throw std::bad_alloc();
     };
     RollingOccupancyMap a(pa, log), ref(params(dr.path), log);

@@ -42,7 +42,7 @@ ChunkStoreConfig storeConfig(const RollingOccupancyMap::AllParameters& p)
   c.enable_io = p.asyncio.enable_io;
   c.io_threads = p.asyncio.num_load_threads + p.asyncio.num_save_threads;
   c.max_pending_saves = p.asyncio.max_pending_saves;
-  c.fault = p.asyncio.fault;
+  c.fault = p.testing.io_fault;
   return c;
 }
 
@@ -181,7 +181,7 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
       for (Cell* c : traversed) c->flags = Cell::kUnseen;
     }
   } guard{targets_, traversed_};
-  const auto& fault = params_.scan_fault;
+  const auto& fault = params_.testing.scan_fault;
   for (const auto& p : points) {
     if (fault) fault(1);
     const Vector3D d = p - source;

@@ -43,7 +43,15 @@ struct AsyncChunkManagerConfig
   size_t num_save_threads{1};
   std::chrono::seconds shutdown_timeout{30};
   size_t max_pending_saves{0};  ///< see ChunkStoreConfig
-  FaultHook fault;              ///< tests only
+};
+
+/// Fault injection for tests; leave empty in production. Kept out of the other parameters so that no
+/// configuration path (YAML, ROS parameters) can set it by accident.
+struct TestHooks
+{
+  FaultHook io_fault;  ///< see chunk_file.hpp
+  /// called with the pass (1 = endpoints, 2 = rays) before each endpoint or ray of a scan; may throw
+  std::function<void(int pass)> scan_fault;
 };
 
 /// Per-map counters (monotonic).
@@ -81,8 +89,7 @@ public:
     /// true: before each scan, wait until every chunk of the window is resident (deterministic, may block)
     bool wait_for_window{false};
     std::chrono::milliseconds window_wait_timeout{10000};
-    /// tests only: called with the pass (1 = endpoints, 2 = rays) before each endpoint or ray of a scan; may throw
-    std::function<void(int pass)> scan_fault;
+    TestHooks testing;
   };
 
   RollingOccupancyMap(const AllParameters& all_params, std::shared_ptr<Logger> logger);
