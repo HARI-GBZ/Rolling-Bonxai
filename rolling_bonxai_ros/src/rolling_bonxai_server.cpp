@@ -112,8 +112,8 @@ void RollingBonxaiServer::loadParameters()
   rolling_params_.wait_for_window = declare_parameter<bool>("rolling.wait_for_window", false);
 
   // changed chunks are saved in the background once their last save is this old (0 = only on eviction/shutdown)
-  rolling_params_.flush_interval = std::chrono::milliseconds(static_cast<int64_t>(
-    1000.0 * declare_parameter<double>("rolling.flush_interval_sec", 60.0)));
+  rolling_params_.flush_interval = RollingBonxai::flushIntervalFromSeconds(
+    declare_parameter<double>("rolling.flush_interval_sec", 60.0));
 }
 
 void RollingBonxaiServer::initLogger()

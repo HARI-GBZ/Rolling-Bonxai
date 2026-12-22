@@ -16,6 +16,7 @@
 //  - Determinism: the map is a function of the input and of which chunks were resident at each scan. With
 //    wait_for_window = true the latter is fixed too, so the result does not depend on thread timing.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -218,5 +219,13 @@ private:
   std::vector<Cell*> traversed_;
   std::vector<CoordT> far_targets_;  // endpoint voxels in chunks that are not resident
 };
+
+/// flush_interval from a parameter in seconds: NaN or <= 0 gives 0 (off); clamped to 1e9 s before the conversion,
+/// since a double too large for int64 milliseconds is undefined behaviour.
+inline std::chrono::milliseconds flushIntervalFromSeconds(double seconds)
+{
+  if (!(seconds > 0.0)) return std::chrono::milliseconds(0);
+  return std::chrono::milliseconds(static_cast<int64_t>(1000.0 * std::min(seconds, 1e9)));
+}
 
 }  // namespace RollingBonxai

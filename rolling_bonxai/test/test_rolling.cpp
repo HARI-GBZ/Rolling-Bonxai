@@ -9,8 +9,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <new>
 #include <random>
@@ -641,4 +643,17 @@ TEST(Rolling, PeriodicFlushKeepsTheMapExact)
   std::cout << "[ info ] " << periodic << " periodic saves, " << all.size() << " voxels" << std::endl;
   EXPECT_GT(periodic, 100u);
   EXPECT_EQ(compare(all, ref.cells).total(), 0u);
+}
+
+// flush_interval_sec comes from a ROS parameter: a huge value must not overflow the conversion to milliseconds.
+TEST(Rolling, FlushIntervalFromSecondsIsClamped)
+{
+  using std::chrono::milliseconds;
+  EXPECT_EQ(flushIntervalFromSeconds(60.0), milliseconds(60000));
+  EXPECT_EQ(flushIntervalFromSeconds(0.5), milliseconds(500));
+  EXPECT_EQ(flushIntervalFromSeconds(1e300), milliseconds(int64_t(1e12)));
+  EXPECT_EQ(flushIntervalFromSeconds(std::numeric_limits<double>::infinity()), milliseconds(int64_t(1e12)));
+  EXPECT_EQ(flushIntervalFromSeconds(std::nan("")), milliseconds(0));
+  EXPECT_EQ(flushIntervalFromSeconds(0.0), milliseconds(0));
+  EXPECT_EQ(flushIntervalFromSeconds(-5.0), milliseconds(0));
 }
