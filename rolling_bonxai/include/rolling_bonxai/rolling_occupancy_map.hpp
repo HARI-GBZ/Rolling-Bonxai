@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -80,6 +81,8 @@ public:
     /// true: before each scan, wait until every chunk of the window is resident (deterministic, may block)
     bool wait_for_window{false};
     std::chrono::milliseconds window_wait_timeout{10000};
+    /// tests only: called with the pass (1 = endpoints, 2 = rays) before each endpoint or ray of a scan; may throw
+    std::function<void(int pass)> scan_fault;
   };
 
   RollingOccupancyMap(const AllParameters& all_params, std::shared_ptr<Logger> logger);

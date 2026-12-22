@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <new>
 #include <random>
 #include <set>
 #include <sstream>
@@ -383,4 +384,41 @@ TEST(Rolling, UnusableInputIsSkipped)
   m.insertPointCloud(junk, o, Vec(0, 0, 0), 9.0);
   EXPECT_EQ(m.getCounters().non_finite_points, 3u);  // 1e300 squared is inf
   EXPECT_EQ(compare(before, cellsOf(m)).total(), 0u);
+}
+
+// A scan that throws half way (here a test fault; in real use bad_alloc) must not leave per-scan marks behind:
+// the next scan has to update every cell it touches by exactly one step, as on a fresh map.
+TEST(Rolling, ThrowingScanLeavesNoMarks)
+{
+  for (int pass : {1, 2}) {
+    SCOPED_TRACE(pass);
+    TmpDir da("throw_a"), dr("throw_r");
+    auto log = std::make_shared<NullLogger>();
+    auto pa = params(da.path);
+    int calls = 0;
+    bool armed = true;
+    pa.scan_fault = [&](int p) {
+      if (armed && p == pass && ++calls == 50) throw std::bad_alloc();
+    };
+    RollingOccupancyMap a(pa, log), ref(params(dr.path), log);
+    Scene sc;
+    const Vec o(0.2, 0.1, 0.3);
+    const auto pts = sc.scan(o, 2000);
+    EXPECT_THROW(a.insertPointCloud(pts, o, Vec(0, 0, 0), 9.0), std::bad_alloc);
+    armed = false;
+    const Cells before = cellsOf(a);
+    a.insertPointCloud(pts, o, Vec(0, 0, 0), 9.0);
+    ref.insertPointCloud(pts, o, Vec(0, 0, 0), 9.0);
+    const Cells after = cellsOf(a), one = cellsOf(ref);
+    const int32_t unknown = Cell{}.log_odds;
+    size_t wrong = 0;
+    for (const auto& [k, v] : one) {
+      const auto b = before.find(k);
+      const auto f = after.find(k);
+      const int32_t start = b == before.end() ? unknown : b->second;
+      if (f == after.end() || f->second - start != v - unknown) ++wrong;
+    }
+    EXPECT_GT(one.size(), 1000u);
+    EXPECT_EQ(wrong, 0u);
+  }
 }

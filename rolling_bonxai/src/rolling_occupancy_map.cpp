@@ -166,7 +166,24 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
   const double max_sq = max_range * max_range;
   Cursor cur;
   targets_.clear();
+  traversed_.clear();
+  // If anything below throws (bad_alloc, a test fault), clear every mark set so far, so the next scan updates
+  // those cells normally. The updates already applied stay: the map is valid but holds part of this scan.
+  struct MarkGuard
+  {
+    std::vector<std::pair<CoordT, Cell*>>& targets;
+    std::vector<Cell*>& traversed;
+    bool done{false};
+    ~MarkGuard()
+    {
+      if (done) return;
+      for (auto& t : targets) t.second->flags = Cell::kUnseen;
+      for (Cell* c : traversed) c->flags = Cell::kUnseen;
+    }
+  } guard{targets_, traversed_};
+  const auto& fault = params_.scan_fault;
   for (const auto& p : points) {
+    if (fault) fault(1);
     const Vector3D d = p - source;
     const double sq = d.squaredNorm();
     if (!std::isfinite(sq)) {
@@ -193,7 +210,6 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
 
   // 2. rays
   const Key origin = geo_.voxelOf(source.x(), source.y(), source.z());
-  traversed_.clear();
   Cursor ray_cur;
   auto visit = [&](const Key& k) {
     ChunkStore::Resident* chunk = lookup(ray_cur, k);
@@ -203,14 +219,15 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
     }
     Cell* cell = chunk->acc.value(k, true);
     if (cell->flags == Cell::kUnseen) {
+      traversed_.push_back(cell);  // record first: a throwing push_back must not leave an unrecorded mark
       chunk->dirty = true;
       cell->flags = Cell::kFree;
       applyMiss(cell);
-      traversed_.push_back(cell);
     }
   };
   const double res = geo_.resolution();
   for (const auto& [k, cell] : targets_) {
+    if (fault) fault(2);
     if (params_.ray_mode == RayMode::Exact) {
       exactRay(source.x(), source.y(), source.z(), origin, k, res, visit);
     } else {
@@ -228,6 +245,7 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
     cell->flags = Cell::kUnseen;
   }
   for (Cell* cell : traversed_) cell->flags = Cell::kUnseen;
+  guard.done = true;
 }
 
 const Cell* RollingOccupancyMap::cellAt(const CoordT& k) const
