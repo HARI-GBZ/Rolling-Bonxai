@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 namespace RollingBonxai
 {
@@ -142,7 +143,7 @@ void RollingOccupancyMap::insertScan(const std::vector<Vector3D>& points, const 
 
 // One scan, in three passes (the semantics of upstream Bonxai's ProbabilisticMap):
 //  1. endpoints: mark each endpoint voxel kHit or kFree (a hit wins), remember each distinct one once;
-//  2. rays: walk from the sensor to every distinct endpoint voxel; a voxel still kUnseen is not an endpoint, so it
+//  2. rays: walk from the sensor to every distinct endpoint voxel, resident or not; a voxel still kUnseen is not an endpoint, so it
 //     gets its miss now and is marked kFree (later rays skip it);
 //  3. apply one hit or miss to every endpoint voxel and clear all marks.
 // Every touched voxel is updated exactly once, whatever the order of the points.
@@ -173,6 +174,7 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
   Cursor cur;
   targets_.clear();
   traversed_.clear();
+  far_targets_.clear();
   // If anything below throws (bad_alloc, a test fault), clear every mark set so far, so the next scan updates
   // those cells normally. The updates already applied stay: the map is valid but holds part of this scan.
   struct MarkGuard
@@ -202,6 +204,7 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
     ChunkStore::Resident* chunk = lookup(cur, k);
     if (!chunk) {
       ++counters_.dropped_endpoints;
+      far_targets_.push_back(k);  // no cell to update, but its ray still crosses resident voxels
       continue;
     }
     chunk->dirty = true;
@@ -214,7 +217,12 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
     }
   }
 
-  // 2. rays
+  // non-resident endpoints carry no mark, so they are de-duplicated here: one ray per distinct voxel
+  auto less = [](const Key& a, const Key& b) { return std::tie(a.x, a.y, a.z) < std::tie(b.x, b.y, b.z); };
+  std::sort(far_targets_.begin(), far_targets_.end(), less);
+  far_targets_.erase(std::unique(far_targets_.begin(), far_targets_.end()), far_targets_.end());
+
+  // 2. rays (visit() skips, and counts, the voxels of chunks that are not resident)
   const Key origin = geo_.voxelOf(source.x(), source.y(), source.z());
   Cursor ray_cur;
   auto visit = [&](const Key& k) {
@@ -232,14 +240,16 @@ void RollingOccupancyMap::integrate(const std::vector<Vector3D>& points, const V
     }
   };
   const double res = geo_.resolution();
-  for (const auto& [k, cell] : targets_) {
+  auto trace = [&](const Key& k) {
     if (fault) fault(2);
     if (params_.ray_mode == RayMode::Exact) {
       exactRay(source.x(), source.y(), source.z(), origin, k, res, visit);
     } else {
       bresenhamRay(origin, k, visit);
     }
-  }
+  };
+  for (const auto& t : targets_) trace(t.first);
+  for (const Key& k : far_targets_) trace(k);
 
   // 3. apply endpoints, clear marks
   for (const auto& [k, cell] : targets_) {

@@ -463,3 +463,30 @@ TEST(Rolling, HitBeatsMaxRangeMissInTheSameVoxel)
     EXPECT_TRUE(m.isOccupied(hit));
   }
 }
+
+// An endpoint in a chunk that is not resident is dropped, but its ray still clears the resident voxels it crosses
+// (planar policy, one row of chunks; the point ends above it). Several points ending in the same non-resident voxel
+// trace one ray, like resident endpoints.
+TEST(Rolling, RayToNonResidentEndpointClearsResidentVoxels)
+{
+  const Vec o(0.25, 0.25, 1.05);
+  const Vec end(0.25 + 6.0, 0.25, 6.5);  // ~8.2 m away, chunk row z = 1 (not resident)
+  const Vec mid = o + (end - o) * 0.5;   // z = 3.8: inside the resident row
+  size_t skipped_one = 0;
+  for (int copies : {1, 3}) {
+    TmpDir dir("planar");
+    auto log = std::make_shared<NullLogger>();
+    auto p = params(dir.path);
+    p.loading_policy_name = "planar";
+    p.planar_use_relative = false;
+    p.planar_z_min = p.planar_z_max = 0;  // only the chunk row z in [0, 5) m is resident
+    RollingOccupancyMap m(p, log);
+    m.insertPointCloud(std::vector<Vec>(copies, end), o, Vec(0, 0, 0), 9.0);
+    EXPECT_EQ(m.getCounters().dropped_endpoints, size_t(copies));
+    EXPECT_GT(m.getCounters().skipped_ray_voxels, 0u);
+    EXPECT_TRUE(m.isFree(mid)) << "a ray voxel inside the resident row got no miss";
+    EXPECT_FALSE(m.isOccupied(end));
+    if (copies == 1) skipped_one = m.getCounters().skipped_ray_voxels;
+    else EXPECT_EQ(m.getCounters().skipped_ray_voxels, skipped_one) << "the ray was traced more than once";
+  }
+}

@@ -59,7 +59,7 @@ struct RollingCounters
 {
   uint64_t scans{0};
   uint64_t skipped_scans{0};         ///< unusable sensor origin or range
-  uint64_t dropped_endpoints{0};     ///< endpoint voxel in a chunk that was not resident
+  uint64_t dropped_endpoints{0};     ///< endpoint voxel in a chunk that was not resident (its ray is still traced)
   uint64_t skipped_ray_voxels{0};    ///< ray voxel in a chunk that was not resident
   uint64_t non_finite_points{0};
   uint64_t window_moves{0};
@@ -208,6 +208,7 @@ private:
   std::vector<Vector3D> points_;
   std::vector<std::pair<CoordT, Cell*>> targets_;
   std::vector<Cell*> traversed_;
+  std::vector<CoordT> far_targets_;  // endpoint voxels in chunks that are not resident
 };
 
 }  // namespace RollingBonxai
