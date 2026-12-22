@@ -422,3 +422,20 @@ TEST(Rolling, ThrowingScanLeavesNoMarks)
     EXPECT_EQ(wrong, 0u);
   }
 }
+
+// hysteresis_ratio is checked before the window uses it: a huge or NaN ratio must not reach the integer margin.
+TEST(Rolling, BadHysteresisIsRejected)
+{
+  TmpDir dir("hyst");
+  auto log = std::make_shared<NullLogger>();
+  for (double h : {-0.1, 1.5, 1e12, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    auto p = params(dir.path);
+    p.hysteresis_ratio = h;
+    EXPECT_THROW(RollingOccupancyMap(p, log), std::invalid_argument) << h;
+  }
+  for (double h : {0.0, 0.2, 1.0}) {
+    auto p = params(dir.path);
+    p.hysteresis_ratio = h;
+    EXPECT_NO_THROW(RollingOccupancyMap(p, log)) << h;
+  }
+}

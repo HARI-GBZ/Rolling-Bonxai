@@ -36,6 +36,13 @@ WindowShape shapeFrom(const RollingOccupancyMap::AllParameters& p)
   return s;
 }
 
+/// Checked here, before Window turns it into an integer margin (a huge or NaN ratio would overflow that).
+double checkedHysteresis(double h)
+{
+  if (!(h >= 0.0 && h <= 1.0)) throw std::invalid_argument("hysteresis_ratio must be in [0, 1]");
+  return h;
+}
+
 ChunkStoreConfig storeConfig(const RollingOccupancyMap::AllParameters& p)
 {
   ChunkStoreConfig c;
@@ -72,10 +79,9 @@ RollingOccupancyMap::RollingOccupancyMap(const AllParameters& all_params, std::s
     : params_(all_params),
       logger_(std::move(logger)),
       geo_(all_params.map_params.resolution, all_params.chunk_size),
-      window_(geo_, shapeFrom(all_params), all_params.hysteresis_ratio),
+      window_(geo_, shapeFrom(all_params), checkedHysteresis(all_params.hysteresis_ratio)),
       options_(optionsFrom(all_params.map_params))
 {
-  if (!(params_.hysteresis_ratio >= 0.0)) throw std::invalid_argument("hysteresis_ratio must be >= 0");
   if (std::abs(geo_.chunkSizeMeters() - params_.chunk_size) > 1e-9) {
     logger_->log_warn("[RollingBonxai]: chunk_size " + std::to_string(params_.chunk_size) +
                       " m is not a whole number of voxels; using " + std::to_string(geo_.chunkSizeMeters()) + " m (" +
