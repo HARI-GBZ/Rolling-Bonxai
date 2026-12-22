@@ -24,6 +24,7 @@ namespace RollingBonxai
 
 /// Called before each file operation with its name ("open", "write", "fsync", "rename", "dirsync", "read");
 /// returning true makes that operation fail with EIO ("write" first writes half of the buffer). For tests.
+/// ChunkStore also calls it with "submit" before queuing a job; true makes the queuing throw std::bad_alloc.
 using FaultHook = std::function<bool(const char* op)>;
 
 enum class LoadStatus

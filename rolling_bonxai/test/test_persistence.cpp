@@ -706,3 +706,53 @@ TEST(ChunkStore, EvictionWaitsForPeriodicWrite)
     EXPECT_EQ(cell->log_odds, 222) << "an older write landed last";
   }
 }
+
+// Queuing an I/O job can throw (bad_alloc). The chunk must not be left in a state nothing revisits: a load that
+// could not be queued is issued again by the next reconcile, an eviction save or a periodic save that could not be
+// queued leaves the chunk dirty, so it is still saved (here by flush) and nothing is lost.
+TEST(ChunkStore, ThrowingSubmitLeavesNoChunkStuck)
+{
+  ChunkGeometry g(0.1, 2.0);
+  const ChunkCoord c(0, 0, 0);
+  auto saved = [&](const std::string& dir) {
+    auto r = ChunkFiles(dir, g).load(c);
+    const Cell* cell = r.grid ? r.grid->createConstAccessor().value(Key{1, 1, 1}) : nullptr;
+    return cell ? cell->log_odds : 0;
+  };
+  for (size_t threads : {0u, 1u}) {
+    for (const std::string which : {"load", "eviction", "periodic"}) {
+      SCOPED_TRACE(which + ", io threads " + std::to_string(threads));
+      TmpDir dir("submit_" + which);
+      std::atomic<int> throws{0};
+      {
+        ChunkStore store(dir.path, g, storeCfg(threads, [&](const char* op) {
+          return std::string(op) == "submit" && throws > 0 && throws-- > 0;
+        }), std::make_shared<NullLogger>());
+        Window w(g, WindowShape{0, 0, 0, 0}, 0.0);
+        w.update(Key{0, 0, 0});
+        if (which == "load") {
+          throws = 1;
+          EXPECT_THROW(store.reconcile(w), std::bad_alloc);
+          EXPECT_TRUE(store.waitForWindow(w, std::chrono::seconds(5)));
+          EXPECT_NE(store.resident(c), nullptr) << "the chunk whose load could not be queued never became resident";
+          continue;
+        }
+        ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(5)));
+        Cell cell;
+        cell.log_odds = 333;
+        store.resident(c)->acc.setValue(Key{1, 1, 1}, cell);
+        store.resident(c)->dirty = true;
+        throws = 1;
+        if (which == "eviction") {
+          w.update(Key{100 * g.dim(), 0, 0});
+          EXPECT_THROW(store.reconcile(w), std::bad_alloc);
+        } else {
+          EXPECT_THROW(store.saveOlderThan(std::chrono::milliseconds(0), 1), std::bad_alloc);
+        }
+        EXPECT_TRUE(store.flush());
+        EXPECT_EQ(saved(dir.path), 333) << "the save that could not be queued was never made";
+        EXPECT_EQ(store.savingCount(), 0u);
+      }
+    }
+  }
+}

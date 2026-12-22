@@ -1,6 +1,7 @@
 #include "rolling_bonxai/chunk_store.hpp"
 
 #include <algorithm>
+#include <new>
 #include <stdexcept>
 
 namespace RollingBonxai
@@ -61,6 +62,7 @@ size_t ChunkStore::count(State st) const
 void ChunkStore::submit(Job job)
 {
   // counted only once queued: if queuing throws, nothing waits for a result that will never come
+  if (cfg_.fault && cfg_.fault("submit")) throw std::bad_alloc();
   if (threads_.empty()) {
     Result r = run(job);
     job.grid.reset();
@@ -255,11 +257,12 @@ size_t ChunkStore::saveOlderThan(std::chrono::steady_clock::duration age, size_t
     if (s.state != State::Resident || !s.wanted || s.writing || !s.chunk->dirty || now - s.chunk->written < age) {
       continue;
     }
-    Job job{true, c, nullptr, files_.encode(c, *s.chunk->grid)};  // encoded here: the map goes on changing the grid
+    // encoded here: the map goes on changing the grid. The state changes only once the job is queued, so a submit
+    // that throws leaves the chunk dirty and saved later.
+    submit(Job{true, c, nullptr, files_.encode(c, *s.chunk->grid)});
     s.writing = true;
     s.chunk->dirty = false;
     s.chunk->written = now;
-    submit(std::move(job));
     ++counters_.periodic_saves;
     ++started;
   }
@@ -268,9 +271,9 @@ size_t ChunkStore::saveOlderThan(std::chrono::steady_clock::duration age, size_t
 
 void ChunkStore::startSave(const ChunkCoord& c, Slot& s)
 {
+  submit(Job{true, c, s.chunk->grid, {}});  // first: if it throws, the chunk keeps its state and is saved later
   s.state = State::Saving;
   s.retry_save = false;
-  submit(Job{true, c, s.chunk->grid, {}});
 }
 
 void ChunkStore::reconcile(const Window& window)
@@ -287,8 +290,8 @@ void ChunkStore::reconcile(const Window& window)
         continue;
       }
       if (now >= s.retry_at) {
-        s.state = State::Loading;
         submit(Job{false, it->first, nullptr, {}});
+        s.state = State::Loading;
       }
     } else if (!s.wanted && s.state == State::Resident && !s.writing) {  // writing: evicted once it is written
       if (s.chunk->dirty && cfg_.enable_io) {
@@ -332,7 +335,12 @@ void ChunkStore::reconcile(const Window& window)
       return;
     }
     s.state = State::Loading;
-    submit(Job{false, c, nullptr, {}});
+    try {
+      submit(Job{false, c, nullptr, {}});
+    } catch (...) {  // no load queued: drop the slot, the next reconcile asks again
+      slots_.erase(c);
+      throw;
+    }
   });
 
   // memory bound: chunks waiting to be written are not resident but still in memory
