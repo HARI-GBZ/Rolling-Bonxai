@@ -199,6 +199,34 @@ TEST(ChunkFile, MapInfoIsComparedByValue)
   EXPECT_THROW(ChunkFiles(dir.path, g).open(), std::runtime_error);
 }
 
+// A folder written by the old engine (<coord>/<coord>.chunk) cannot be read by this one. Taking it over would hide
+// the old map without a word, so it is refused, and nothing in it is changed.
+TEST(ChunkFile, OldFormatFolderIsRefused)
+{
+  ChunkGeometry g(0.1, 5.0);
+  for (const std::string old : {"/0_0_0/0_0_0.chunk", "/-1_2_0/-1_2_0.chunk"}) {
+    TmpDir dir("oldformat");
+    fs::create_directories(fs::path(dir.path + old).parent_path());
+    writeFile(dir.path + old, "old map bytes");
+    std::set<std::string> before;
+    for (auto& e : fs::recursive_directory_iterator(dir.path)) before.insert(e.path().string());
+    ChunkFiles files(dir.path, g);
+    try {
+      files.open();
+      ADD_FAILURE() << "an old-format folder was taken over";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string(e.what()).find("old format"), std::string::npos) << e.what();
+    }
+    std::set<std::string> after;
+    for (auto& e : fs::recursive_directory_iterator(dir.path)) after.insert(e.path().string());
+    EXPECT_EQ(before, after) << "the refused folder was changed";
+  }
+  TmpDir dir("newformat");  // our own folder with an unrelated subfolder is fine
+  fs::create_directories(dir.path + "/notes");
+  ChunkFiles(dir.path, g).open();
+  EXPECT_NO_THROW(ChunkFiles(dir.path, g).open());
+}
+
 // Fault injection: whichever step of a save fails, the previous file is still there, complete, and loads with the
 // previous content; no temp file is left behind.
 TEST(ChunkFile, FailedSaveLeavesThePreviousFile)

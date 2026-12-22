@@ -49,7 +49,7 @@ public:
 
   /// Creates the folder, removes temp files left by a crash, and checks (or writes, like a chunk: temp file, fsync,
   /// rename) the folder's MAP_INFO. Throws std::runtime_error if the folder belongs to a map with another format,
-  /// voxel size or chunk size. Returns a warning to log ("" if none), e.g. when a torn MAP_INFO was rewritten.
+  /// voxel size or chunk size, or that holds a map of the old engine (<coord>/<coord>.chunk). Returns a warning to log ("" if none), e.g. when a torn MAP_INFO was rewritten.
   std::string open();
 
   std::string path(const ChunkCoord& c) const;

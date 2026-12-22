@@ -159,6 +159,21 @@ ChunkFiles::ChunkFiles(std::string folder, const ChunkGeometry& geo, FaultHook f
 
 std::string ChunkFiles::open()
 {
+  // A folder of the old engine (<coord>/<coord>.chunk, no MAP_INFO) is refused before anything is written into it:
+  // this version cannot read it, and taking it over would hide the old map without a word.
+  if (fs::is_directory(folder_) && !fs::exists(fs::path(folder_) / "MAP_INFO")) {
+    for (const auto& e : fs::directory_iterator(folder_)) {
+      bool old = e.path().extension() == ".chunk";
+      if (!old && e.is_directory()) {
+        for (const auto& f : fs::directory_iterator(e.path())) old = old || f.path().extension() == ".chunk";
+      }
+      if (old) {
+        throw std::runtime_error("chunk folder " + folder_ + " holds a map in the old format (" +
+                                 e.path().filename().string() + ": <coord>/<coord>.chunk files) that this version "
+                                 "cannot read; nothing was changed. Use another folder, or move the old map away.");
+      }
+    }
+  }
   fs::create_directories(folder_);
   for (const auto& entry : fs::directory_iterator(folder_)) {
     // a temp file is never the current version of a chunk: it is what a crash left before its rename
