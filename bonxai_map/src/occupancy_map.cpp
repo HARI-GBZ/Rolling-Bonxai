@@ -200,7 +200,7 @@ Occupancy::OccupancyMapStats OccupancyMap::getQuickStats() const noexcept {
     stats.total_insertions = total_insertions_;
     stats.hit_points_added = hit_points_added_;
     stats.miss_points_added = miss_points_added_;
-    stats.current_update_cycle = update_count_;
+    stats.current_update_cycle = static_cast<uint8_t>(update_count_);
     stats.has_data = stats.total_active_cells > 0;
     
     return stats;
@@ -414,9 +414,12 @@ void OccupancyMap::updateFreeCellsPreRayTrace() {
 }
 
 void OccupancyMap::incrementUpdateCount() noexcept {
-    if (++update_count_ == 4) {
-        update_count_ = 1;
-    }
+    // The id must differ from the id of every earlier update that can still be stored in a cell. With only
+    // three ids (1,2,3) a cell updated three scans ago carries the current id and its update was skipped.
+    // Counting up (skipping 4 = "never") makes a clash impossible short of 2^31 scans.
+    ++update_count_;
+    if (update_count_ == 4) { ++update_count_; }
+    if (update_count_ < 1) { update_count_ = 1; }
 }
 
 // ============================================================================
