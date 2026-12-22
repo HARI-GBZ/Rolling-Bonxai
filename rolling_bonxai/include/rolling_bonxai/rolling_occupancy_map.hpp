@@ -189,6 +189,8 @@ public:
   /// Chunks that left the window and are not on disk yet. Grows without bound only while saves fail (the map keeps
   /// the data rather than drop it); watch it to detect a failing disk.
   [[nodiscard]] size_t getPendingSaveCount() const { return store_->pendingSaveCount(); }
+  /// Chunks that could not be loaded (scans skip them; loads are retried with a growing delay).
+  [[nodiscard]] size_t getFailedChunkCount() const { return store_->failedCount(); }
   [[nodiscard]] const AllParameters& getParams() const noexcept { return params_; }
 
 private:

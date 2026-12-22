@@ -254,6 +254,13 @@ void RollingBonxaiServer::publishStats()
   cs.active_chunk_count = occupancy_map_->getActiveChunkCount();
   cs.dirty_chunk_count = occupancy_map_->getDirtyChunkCount();
   cs.clean_chunk_count = occupancy_map_->getCleanChunkCount();
+  const auto& io = occupancy_map_->getStoreCounters();
+  cs.pending_save_count = occupancy_map_->getPendingSaveCount();
+  cs.failed_chunk_count = occupancy_map_->getFailedChunkCount();
+  cs.save_failures = io.save_failures;
+  cs.load_io_errors = io.load_io_errors;
+  cs.quarantined = io.quarantined;
+  cs.incompatible = io.incompatible;
   chunk_stats_pub_->publish(cs);
 
   const auto qs = occupancy_map_->getStats(false);

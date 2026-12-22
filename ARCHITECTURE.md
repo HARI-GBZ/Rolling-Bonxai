@@ -44,7 +44,8 @@ absent only after its save finished, so a load never reads an outdated file. A f
 puts the chunk in Failed (scans skip it, `waitForWindow` does not wait for it); a failed save keeps the data in memory.
 Both are retried after a delay that doubles per failure (1 s up to 60 s) and are logged once per failure streak (a
 Failed chunk that leaves the window is remembered, up to the window's chunk count, so re-entering keeps its delay); while
-saves fail the save cap cannot hold, which is logged and visible in `getPendingSaveCount()`. With `flush_interval`,
+saves fail the save cap cannot hold, which is logged and visible in `getPendingSaveCount()`; the server publishes it with the failure counters in
+`/rolling_bonxai/chunk_stats`. With `flush_interval`,
 changed chunks are also saved in the background (the chunk stays resident; it is not evicted or saved again until that
 write is done). The destructor saves everything.
 
