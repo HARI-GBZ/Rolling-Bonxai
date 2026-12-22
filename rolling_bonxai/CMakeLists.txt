@@ -23,14 +23,12 @@ find_package(yaml-cpp REQUIRED)
 # Create the library
 # ============================================================================
 
+find_package(Threads REQUIRED)
+
 add_library(${PROJECT_NAME} SHARED
   src/common.cpp
-  src/coordinate_system.cpp
-  src/chunk_storage.cpp
-  src/transition_manager.cpp
-  src/chunk_loading_policies.cpp
-  src/file_storage_backend.cpp
-  src/async_chunk_manager.cpp
+  src/chunk_file.cpp
+  src/chunk_store.cpp
   src/rolling_occupancy_map.cpp
 )
 
@@ -51,6 +49,7 @@ target_link_libraries(${PROJECT_NAME}
     bonxai_core::bonxai_core
     bonxai_map::bonxai_map
     yaml-cpp
+    Threads::Threads
 )
 
 # Export dependencies for downstream packages
@@ -106,164 +105,23 @@ if(BUILD_TESTING)
   find_package(bonxai_core REQUIRED)
   find_package(bonxai_map REQUIRED)
 
-  add_library(${PROJECT_NAME}_testlib STATIC
-    src/common.cpp
-    src/coordinate_system.cpp
-    src/chunk_storage.cpp
-    src/transition_manager.cpp
-    src/chunk_loading_policies.cpp
-    src/file_storage_backend.cpp
-    src/rolling_occupancy_map.cpp
-  )
-
-  target_include_directories(${PROJECT_NAME}_testlib PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-  )
-
-  target_link_libraries(${PROJECT_NAME}_testlib PUBLIC
-    bonxai_core::bonxai_core
-    bonxai_map::bonxai_map
-    yaml-cpp
-  )
-
-  ament_target_dependencies(${PROJECT_NAME}_testlib PUBLIC
-    Eigen3
-  )
-
-  ## Common tests
-  ament_add_gtest(test_common
-    test/test_common.cpp
-  )
-
-  target_include_directories(test_common PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-  )
-
-  target_link_libraries(test_common
-    ${PROJECT_NAME}_testlib  # Link against the static library
-  )
-
-  ament_target_dependencies(test_common
-    Eigen3
-    bonxai_core
-    bonxai_map
-  )
-
-  ## Coordinate System tests
-  ament_add_gtest(test_coordinate_system
-    test/test_coordinate_system.cpp
-  )
-
-  target_include_directories(test_coordinate_system PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-  )
-
-  target_link_libraries(test_coordinate_system
-    ${PROJECT_NAME}_testlib  # Link against the static library
-  )
-
-  ament_target_dependencies(test_coordinate_system
-    Eigen3
-    bonxai_core
-    bonxai_map
-  )
-
-    ## File Storage Backend tests
-  ament_add_gtest(test_file_storage_backend
-    test/test_file_storage_backend.cpp
-  )
-
-  target_include_directories(test_file_storage_backend PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-  )
-
-  target_link_libraries(test_file_storage_backend
-    ${PROJECT_NAME}_testlib  # Link against the static library
-  )
-
-  ament_target_dependencies(test_file_storage_backend
-    Eigen3
-    bonxai_core
-    bonxai_map
-  )
-
-  ## Chunk Storage tests
-  ament_add_gtest(test_chunk_storage
-    test/test_chunk_storage.cpp
-  )
-
-  target_include_directories(test_chunk_storage PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-  )
-
-  target_link_libraries(test_chunk_storage
-    ${PROJECT_NAME}_testlib  # Link against the static library
-  )
-
-  ament_target_dependencies(test_chunk_storage
-    Eigen3
-    bonxai_core
-    bonxai_map
-  )
-
-  ## Chunk Loading Policy
-  ament_add_gtest(test_chunk_loading_policy
-    test/test_chunk_loading_policy.cpp
-  )
-
-  target_include_directories(test_chunk_loading_policy PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-  )
-
-  target_link_libraries(test_chunk_loading_policy
-    ${PROJECT_NAME}_testlib  # Link against the static library
-  )
-
-  ament_target_dependencies(test_chunk_loading_policy
-    Eigen3
-    bonxai_core
-    bonxai_map
-  )
-
-  ## Transition manager tests
-  ament_add_gtest(test_transition_manager
-    test/test_transition_manager.cpp
-  )
-
-  target_include_directories(test_transition_manager PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-  )
-
-  target_link_libraries(test_transition_manager
-    ${PROJECT_NAME}_testlib  # Link against the static library
-  )
-
-  ament_target_dependencies(test_transition_manager
-    Eigen3
-    bonxai_core
-    bonxai_map
-  )
+  # every test binary links the library itself
+  foreach(test_name test_common test_core test_persistence test_rolling test_invariants)
+    ament_add_gtest(${test_name} test/${test_name}.cpp TIMEOUT 600)
+    target_link_libraries(${test_name} ${PROJECT_NAME})
+  endforeach()
 
 endif()
 
 # ============================================================================
-# Optional: Build Benchmarks
+# Optional: synthetic benchmark (no data needed)
 # ============================================================================
 
 option(BUILD_BENCHMARKS "Build benchmark executables" OFF)
 
 if(BUILD_BENCHMARKS)
-  message(STATUS "Building benchmarks (BUILD_BENCHMARKS=ON)")
-  add_subdirectory(benchmark)
-else()
-  message(STATUS "Skipping benchmarks (BUILD_BENCHMARKS=OFF)")
+  add_executable(bench_synthetic benchmark/bench_synthetic.cpp)
+  target_link_libraries(bench_synthetic ${PROJECT_NAME})
 endif()
 
 # ============================================================================
