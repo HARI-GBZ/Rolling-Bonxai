@@ -296,7 +296,7 @@ Loads chunks within `neighborhood.radius` horizontally and within the `z_min`/`z
 
 | Parameter | Type | Default | Unit / Significance |
 |-----------|------|---------|---------------------|
-| `rolling.storage.full_save_folder_path` | string | `""` | **Unitless path string.** Full filesystem path where chunk files (`.chunk`) and timestamp files (`.timestamp`) are saved to and loaded from. Must be readable and writable by the process. Example: `"/home/robot/bonxai_chunks"`. |
+| `rolling.storage.full_save_folder_path` | string | `""` | **Unitless path string.** Folder where chunk files (`c_<x>_<y>_<z>.rbc`), `MAP_INFO` and `LOCK` live. Must be readable and writable by the process. One map per folder: a second map on a folder in use fails at start. A folder of the old engine (`<coord>/<coord>.chunk`) is refused; use a new folder. Example: `"/home/robot/bonxai_chunks"`. |
 
 ### Rolling / Async I/O (`rolling.asyncio.*`)
 
@@ -305,6 +305,14 @@ Loads chunks within `neighborhood.radius` horizontally and within the `z_min`/`z
 | `rolling.asyncio.enable_io` | bool | `true` | **Unitless boolean.** Master switch for disk I/O. When `false`, evicted chunks are discarded and nothing is loaded from disk, so revisited areas start empty. Keep `true` for persistent, large-area mapping. |
 | `rolling.asyncio.num_load_threads` | int | `3` | **Unitless (thread count).** Number of dedicated worker threads for loading chunks from disk. Higher values allow more concurrent loads but consume more CPU. |
 | `rolling.asyncio.num_save_threads` | int | `1` | **Unitless (thread count).** Number of dedicated worker threads for saving chunks to disk. Saves are naturally serialised per-chunk (different files), so 1 is usually sufficient. |
+
+### Rolling / Engine (`rolling.*`)
+
+| Parameter | Type | Default | Unit / Significance |
+|-----------|------|---------|---------------------|
+| `rolling.ray_mode` | string | `"exact"` | `"exact"` (every voxel a ray crosses) or `"approximate"` (the original Bresenham walk, faster). Any other value is an error at start. |
+| `rolling.wait_for_window` | bool | `false` | `true`: each scan waits until the window is loaded (deterministic, can block; a chunk whose load keeps failing is not waited for). |
+| `rolling.flush_interval_sec` | double | `60.0` | **Seconds.** Changed chunks are saved in the background once their last save is this old, so a crash loses at most about this much mapping. Each changed chunk is rewritten at most once per interval (disk writes ≈ changed chunks × chunk file size per interval). `0` = save only when chunks leave the window and at shutdown. |
 
 ### Server (`server.*`)
 

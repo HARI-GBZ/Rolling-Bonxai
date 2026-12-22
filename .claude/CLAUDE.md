@@ -73,8 +73,10 @@ per distinct endpoint voxel, apply one update per voxel). Each part's invariants
 - `voxel_key.hpp` — `ChunkGeometry`: voxel key = floor(p / res), chunk = floor_div(key, D); the 4-byte `Cell`.
 - `ray.hpp` — exact Amanatides & Woo (default) and the original Bresenham walk.
 - `window.hpp` — per-axis reference with hysteresis, `guaranteedRange()`.
-- `chunk_store.hpp` — chunk lifecycle (Loading / Resident / Saving) owned by the mapping thread; I/O pool.
-- `chunk_file.hpp` — atomic, checksummed chunk files (`c_<x>_<y>_<z>.rbc`) and `MAP_INFO`.
+- `chunk_store.hpp` — chunk lifecycle (Loading / Resident / Saving / Failed) owned by the mapping thread; I/O pool;
+  retries with backoff; periodic background saves (`flush_interval`).
+- `chunk_file.hpp` — atomic, checksummed chunk files (`c_<x>_<y>_<z>.rbc`), `MAP_INFO`, the folder lock (`LOCK`).
+Fault-injection hooks for tests live in `AllParameters::testing`; nothing else sets them.
 `common.hpp` still holds `MapParams`, `ChunkCoord` and the older `ManagedChunk` (no longer used by the map).
 
 The mermaid data-flow diagram in `ARCHITECTURE.md` (drawn for the engine before the rewrite) traces point cloud → TF/PCL → engine → disk → published topics.

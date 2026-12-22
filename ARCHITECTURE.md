@@ -38,14 +38,21 @@ scan, whatever the order of the points. Rays: exact Amanatides & Woo (default) o
 reference chunk widened by `hysteresis_ratio * D` voxels. `guaranteedRange()` is the range the window always covers:
 `radius * D >= margin + ceil(range / res) + 1` (mathematically `ceil(range / res)` suffices; the `+ 1` absorbs the floating-point rounding of endpoints clipped at max range); the constructor warns when it is below `sensor_max_range`.
 
-**Chunk lifecycle (`chunk_store.hpp`).** Chunks are Loading, Resident or Saving, changed only by the mapping thread; I/O
-threads run self-contained load and save jobs. A load is issued only for an absent chunk and a chunk becomes absent only
-after its save finished, so a load never reads an outdated file. Failed saves keep the data and retry; failed loads leave
-the file alone and retry; the destructor saves everything.
+**Chunk lifecycle (`chunk_store.hpp`).** Chunks are Loading, Resident, Saving or Failed, changed only by the mapping
+thread; I/O threads run self-contained load and save jobs. A load is issued only for an absent chunk and a chunk becomes
+absent only after its save finished, so a load never reads an outdated file. A failed load leaves the file alone and
+puts the chunk in Failed (scans skip it, `waitForWindow` does not wait for it); a failed save keeps the data in memory.
+Both are retried after a delay that doubles per failure (1 s up to 60 s) and are logged once per failure streak; while
+saves fail the save cap cannot hold, which is logged and visible in `getPendingSaveCount()`. With `flush_interval`,
+changed chunks are also saved in the background (the chunk stays resident; it is not evicted or saved again until that
+write is done). The destructor saves everything.
 
 **Chunk files (`chunk_file.hpp`).** `<folder>/c_<x>_<y>_<z>.rbc`: a header (magic, version, voxel size, chunk size, key,
 cell count, CRCs) and the sorted cells. Written to a temp file, fsynced, renamed, folder fsynced. Damaged files are moved
-aside as `.corrupt`. `MAP_INFO` refuses a folder of another voxel or chunk size.
+aside as `.corrupt`, and a file larger than any chunk is quarantined without reading it. `MAP_INFO` (written the same
+way, compared field by field, rewritten if a crash left it empty) refuses a folder of another voxel or chunk size. A
+folder of the old engine (`<coord>/<coord>.chunk`) is refused untouched. `flock` on `<folder>/LOCK` keeps a second map
+out of a folder that is in use.
 
 **`RollingOccupancyMap`** ties these together: each `insertPointCloud()` moves the window, reconciles the store (or waits
 for the window with `wait_for_window`), then integrates the scan.
@@ -163,10 +170,11 @@ flowchart TD
 
 Behaviour the code has today that users and contributors should know about. Performance hotspots and their proposed fixes are in [devlogs/2026-10-10/](devlogs/2026-10-10/).
 
-- **Endpoints outside the resident window are dropped (counted in `getCounters()`), and so are the ray voxels outside it.** With `guaranteedRange() >= max_range` this happens only while chunks are still loading; `wait_for_window` removes that too, at the cost of blocking.
-- **The on-disk map is not a snapshot.** Chunks are saved when they leave the window and at shutdown; a crash loses the updates of resident chunks since their last save. Call `flush()` periodically to bound that.
+- **Endpoints outside the resident window are dropped (counted in `getCounters()`), and so are the ray voxels outside it.** Their rays are still traced through the resident chunks. With `guaranteedRange() >= max_range` this happens only while chunks are still loading; `wait_for_window` removes that too, at the cost of blocking.
+- **The on-disk map is not a snapshot.** A crash loses the updates of resident chunks since their last save: at most about `flush_interval` (server default 60 s; library default 0 = until the chunk leaves the window).
+- **While saves fail, memory grows.** Unsaved chunks are kept rather than dropped; the store logs the failure and the cap overrun once, and `getPendingSaveCount()` shows how many chunks wait.
 - **Chunk files are not compressed and the folder grows with the distance driven** (10 bytes per stored cell).
-- **Old `.chunk` folders are not read** (new format `.rbc`). The temporal policy is not supported.
+- **Old `.chunk` folders are not read** (new format `.rbc`): such a folder is refused with an error, not converted. The temporal policy is not supported.
 - **Ignored parameters:** Rolling Bonxai reads `stats.quick_stats` and `server.cleanup_interval_sec` but doesn't use them. It always publishes quick stats, has no periodic cleanup, and has no verbose stats message. `base_frame_id` is unused by both mappers.
 - **Bonxai's 1 Hz stats walk the whole map** on the mapping thread, costing ~14–21% of its CPU on large maps, made worse by a software popcount (the build lacks `-mpopcnt`).
 - **`rolling_bonxai_ros/launch/zed2i_wrapper.launch.py` is a copy of the `bonxai_ros` one.** It loads `zed2i.yaml` from `bonxai_ros`, and its usage text names a launch file that doesn't exist. Untested.
