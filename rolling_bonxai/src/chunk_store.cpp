@@ -12,6 +12,15 @@ std::string name(const ChunkCoord& c)
 {
   return "(" + std::to_string(c.x) + "," + std::to_string(c.y) + "," + std::to_string(c.z) + ")";
 }
+
+/// first * 2^(failures - 1), at most 60 s (but never below `first`)
+std::chrono::milliseconds retryDelay(std::chrono::milliseconds first, int failures)
+{
+  const std::chrono::milliseconds cap = std::max(first, std::chrono::milliseconds(60000));
+  std::chrono::milliseconds d = first;
+  for (int i = 1; i < failures && d < cap; ++i) d *= 2;
+  return std::min(d, cap);
+}
 }  // namespace
 
 ChunkStore::ChunkStore(const std::string& folder, const ChunkGeometry& geo, ChunkStoreConfig cfg,
@@ -161,10 +170,23 @@ void ChunkStore::apply(Result& r)
     case LoadStatus::Incompatible:
     case LoadStatus::IoError:
       (r.load.status == LoadStatus::Incompatible ? counters_.incompatible : counters_.load_io_errors)++;
-      logger_->log_error("[RollingBonxai]: chunk " + name(r.key) + " could not be loaded: " + r.load.error +
-                         (r.error.empty() ? "" : " " + r.error) + "; will retry");
-      slots_.erase(it);  // absent again: the next reconcile asks for it once more, nothing is overwritten
+      if (s.load_failures++ == 0) {  // reported once per failure streak, not per attempt
+        logger_->log_error("[RollingBonxai]: chunk " + name(r.key) + " could not be loaded: " + r.load.error +
+                           (r.error.empty() ? "" : " " + r.error) +
+                           "; the file is left alone, scans skip the chunk, retrying with a growing delay");
+      }
+      if (!s.wanted) {
+        slots_.erase(it);
+        return;
+      }
+      s.state = State::Failed;  // nothing is created in its place, so nothing can be saved over the file
+      s.retry_at = std::chrono::steady_clock::now() + retryDelay(cfg_.retry_backoff, s.load_failures);
       return;
+  }
+  if (s.load_failures > 0) {
+    logger_->log_info("[RollingBonxai]: chunk " + name(r.key) + " loaded after " + std::to_string(s.load_failures) +
+                      " failed attempts");
+    s.load_failures = 0;
   }
   if (!s.wanted) {
     slots_.erase(it);
@@ -185,10 +207,20 @@ void ChunkStore::reconcile(const Window& window)
 {
   applyResults(false);
 
+  const auto now = std::chrono::steady_clock::now();
   for (auto it = slots_.begin(); it != slots_.end();) {
     Slot& s = it->second;
     s.wanted = window.contains(it->first);
-    if (!s.wanted && s.state == State::Resident) {
+    if (s.state == State::Failed) {
+      if (!s.wanted) {
+        it = slots_.erase(it);
+        continue;
+      }
+      if (now >= s.retry_at) {
+        s.state = State::Loading;
+        submit(Job{false, it->first, nullptr});
+      }
+    } else if (!s.wanted && s.state == State::Resident) {
       if (s.chunk->dirty && cfg_.enable_io) {
         startSave(it->first, s);
       } else {
@@ -240,10 +272,14 @@ bool ChunkStore::waitForWindow(const Window& window, std::chrono::milliseconds t
   while (true) {
     reconcile(window);
     bool all = true;
-    window.forEachChunk([&](const ChunkCoord& c) { all = all && resident(c) != nullptr; });
+    window.forEachChunk([&](const ChunkCoord& c) {
+      auto it = slots_.find(c);
+      all = all && it != slots_.end() && (it->second.state == State::Resident || it->second.state == State::Failed);
+    });
     if (all) return true;
     if (std::chrono::steady_clock::now() >= deadline) return false;
-    if (in_flight_ > 0) {
+    if (in_flight_ == 0) return false;  // nothing in flight could change the answer
+    {
       std::unique_lock<std::mutex> lock(mutex_);
       result_cv_.wait_until(lock, deadline, [this] { return !results_.empty(); });
     }

@@ -4,6 +4,7 @@
 // With and without eviction (the evicted part is read back from the chunk files), plus order independence,
 // determinism across I/O thread counts (map and file bytes), and the no-drop guarantee of the window.
 #include <gtest/gtest.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -32,6 +33,16 @@ struct NullLogger : Logger
   void log_info(const std::string&) override {}
   void log_warn(const std::string&) override {}
   void log_error(const std::string&) override {}
+  void log_fatal(const std::string&) override {}
+};
+
+struct CountLogger : Logger
+{
+  int warns{0}, errors{0};
+  void log_debug(const std::string&) override {}
+  void log_info(const std::string&) override {}
+  void log_warn(const std::string&) override { ++warns; }
+  void log_error(const std::string&) override { ++errors; }
   void log_fatal(const std::string&) override {}
 };
 
@@ -489,4 +500,33 @@ TEST(Rolling, RayToNonResidentEndpointClearsResidentVoxels)
     if (copies == 1) skipped_one = m.getCounters().skipped_ray_voxels;
     else EXPECT_EQ(m.getCounters().skipped_ray_voxels, skipped_one) << "the ray was traced more than once";
   }
+}
+
+// The reviewer's scenario: a chunk file the process may not read (left by another user) with wait_for_window. Each
+// scan used to wait out the whole timeout, re-reading the file in a loop and logging every attempt.
+TEST(Rolling, UnreadableChunkDoesNotStallScans)
+{
+  if (::geteuid() == 0) GTEST_SKIP() << "root reads any file";
+  TmpDir dir("eacces");
+  auto log = std::make_shared<CountLogger>();
+  const Vec o(0.5, 0.5, 0.5);
+  {
+    RollingOccupancyMap m(params(dir.path), log);
+    m.insertPointCloud(std::vector<Vec>{Vec(1.0, 1.0, 1.0)}, o, Vec(0, 0, 0), 9.0);
+  }
+  const std::string f = dir.path + "/c_0_0_0.rbc";
+  ASSERT_TRUE(fs::exists(f));
+  ::chmod(f.c_str(), 0);
+  auto p = params(dir.path);
+  p.window_wait_timeout = std::chrono::milliseconds(1000);
+  {
+    RollingOccupancyMap m(p, log);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 3; ++i) m.insertPointCloud(std::vector<Vec>{Vec(2.0, 1.0, 1.0)}, o, Vec(0, 0, 0), 9.0);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(s, 1.0) << "each scan waited out window_wait_timeout";
+    EXPECT_EQ(m.getStoreCounters().load_io_errors, 1u);
+    EXPECT_EQ(log->errors, 1);
+  }
+  ::chmod(f.c_str(), 0644);
 }

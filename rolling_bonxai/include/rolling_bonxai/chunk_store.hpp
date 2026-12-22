@@ -4,9 +4,12 @@
 // reads or changes chunk state. I/O threads only receive self-contained jobs and send back results:
 //
 //   (absent) --want--> Loading --load done--> Resident --unwant, dirty--> Saving --save done--> (absent)
-//                         |                       |                         |  ^
-//                         +--unwanted: drop       +--unwant, clean: drop    |  +-- save failed: retried, data kept
-//                                                                           +-- wanted again: Resident (same grid)
+//                       |   ^  |                  |                         |  ^
+//      load failed -----+   |  +--unwanted: drop  +--unwant, clean: drop    |  +-- save failed: retried, data kept
+//      (I/O error or        |                                               +-- wanted again: Resident (same grid)
+//      incompatible file)   |
+//                 v         | retry due (delay doubles per failure, up to 60 s)
+//               Failed -----+    unwanted: drop. The file is never touched; scans skip the chunk meanwhile.
 //
 // A load is only issued for an absent chunk, and a chunk becomes absent only after its save has finished, so a
 // load can never read a file older than the chunk's last save. While Saving, the grid is shared read-only with the
@@ -35,6 +38,8 @@ struct ChunkStoreConfig
   size_t io_threads{2};      ///< 0: every load and save runs inline on the calling thread
   size_t max_pending_saves{0};  ///< saves in flight before reconcile() waits; 0 = the window's chunk count
   FaultHook fault;           ///< test hook, see chunk_file.hpp
+  /// delay before the first retry of a failed load; it doubles with each further failure, up to 60 s
+  std::chrono::milliseconds retry_backoff{1000};
 };
 
 struct ChunkStoreCounters
@@ -81,7 +86,8 @@ public:
   /// what left it.
   void reconcile(const Window& window);
 
-  /// reconcile() until every chunk of the window is resident (or the timeout passes).
+  /// reconcile() until every chunk of the window is resident or Failed (a failed load is not waited for; it is
+  /// retried later), or the timeout passes. False on timeout.
   bool waitForWindow(const Window& window, std::chrono::milliseconds timeout);
 
   /// Writes every dirty resident chunk (they stay resident) and waits for all I/O in flight.
@@ -106,15 +112,18 @@ public:
   size_t residentCount() const { return count(State::Resident); }
   size_t loadingCount() const { return count(State::Loading); }
   size_t savingCount() const { return count(State::Saving); }
+  size_t failedCount() const { return count(State::Failed); }
   const ChunkStoreCounters& counters() const { return counters_; }
 
 private:
-  enum class State { Loading, Resident, Saving };
+  enum class State { Loading, Resident, Saving, Failed };
   struct Slot
   {
     State state{State::Loading};
     bool wanted{true};
     bool retry_save{false};
+    int load_failures{0};  // consecutive failed loads (Loading/Failed)
+    std::chrono::steady_clock::time_point retry_at{};  // Failed: next load attempt
     std::unique_ptr<Resident> chunk;  // set while Resident or Saving
   };
   struct Job

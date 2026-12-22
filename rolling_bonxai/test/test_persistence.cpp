@@ -29,6 +29,16 @@ struct NullLogger : Logger
   void log_fatal(const std::string&) override {}
 };
 
+struct CountLogger : Logger
+{
+  std::atomic<int> infos{0}, warns{0}, errors{0};
+  void log_debug(const std::string&) override {}
+  void log_info(const std::string&) override { ++infos; }
+  void log_warn(const std::string&) override { ++warns; }
+  void log_error(const std::string&) override { ++errors; }
+  void log_fatal(const std::string&) override {}
+};
+
 struct TmpDir
 {
   std::string path;
@@ -449,10 +459,16 @@ TEST(ChunkStore, FailedLoadIsRetriedAndNeverOverwritesTheFile)
   const std::string before = readFile(ChunkFiles(dir.path, g).path(c));
   std::atomic<int> fail_reads{5};
   {
-    ChunkStore store(dir.path, g, storeCfg(1, [&](const char* op) { return std::string(op) == "read" && fail_reads-- > 0; }), log);
+    auto cfg = storeCfg(1, [&](const char* op) { return std::string(op) == "read" && fail_reads-- > 0; });
+    cfg.retry_backoff = std::chrono::milliseconds(1);
+    ChunkStore store(dir.path, g, cfg, log);
     Window w(g, WindowShape{0, 0, 0, 0}, 0.0);
     w.update(Key{0, 0, 0});
-    ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(10)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!store.resident(c) && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(10)));
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     EXPECT_GE(store.counters().load_io_errors, 5u);
     ASSERT_NE(store.resident(c), nullptr);
     EXPECT_EQ(store.resident(c)->grid->activeCellsCount(), randomGrid(g, c, 500, 3)->activeCellsCount());
@@ -482,4 +498,68 @@ TEST(ChunkStore, ChunksInMemoryAreBounded)
     ASSERT_LE(store.savingCount(), cfg.max_pending_saves);
   }
   std::cout << "[ info ] at most " << worst << " chunk grids in memory (window 27, save cap 30)" << std::endl;
+}
+
+// A file larger than any chunk can be (garbage, or the wrong file) is quarantined from its size alone; reading it
+// whole would allocate its full size first.
+TEST(ChunkFile, OversizedFileIsQuarantinedWithoutReadingIt)
+{
+  TmpDir dir("huge");
+  ChunkGeometry g(0.1, 5.0);
+  const ChunkCoord c(0, 0, 0);
+  ChunkFiles files(dir.path, g);
+  files.open();
+  {
+    std::ofstream out(files.path(c), std::ios::binary);
+    out << "RBXCHNK";
+  }
+  fs::resize_file(files.path(c), uintmax_t(1) << 40);  // 1 TiB, sparse
+  LoadResult r;
+  EXPECT_NO_THROW(r = files.load(c));
+  EXPECT_EQ(r.status, LoadStatus::Quarantined) << r.error;
+  EXPECT_FALSE(fs::exists(files.path(c)));
+}
+
+// A chunk that cannot be read (permissions, a dying disk) must not be re-read on every reconcile, must not make
+// waitForWindow wait out its timeout again and again, and is reported once, not once per attempt. It is retried
+// with a growing delay and loads as soon as the file is readable again.
+TEST(ChunkStore, PermanentLoadFailureIsBackedOff)
+{
+  TmpDir dir("loadbackoff");
+  ChunkGeometry g(0.1, 2.0);
+  auto log = std::make_shared<CountLogger>();
+  const ChunkCoord c(0, 0, 0);
+  {
+    ChunkFiles files(dir.path, g);
+    files.open();
+    ASSERT_TRUE(files.save(c, *randomGrid(g, c, 500, 3)));
+  }
+  std::atomic<bool> failing{true};
+  std::atomic<int> reads{0};
+  {
+    auto cfg = storeCfg(1, [&](const char* op) {
+      if (std::string(op) != "read") return false;
+      ++reads;
+      return bool(failing);
+    });
+    cfg.retry_backoff = std::chrono::milliseconds(200);
+    ChunkStore store(dir.path, g, cfg, log);
+    Window w(g, WindowShape{0, 0, 0, 0}, 0.0);
+    w.update(Key{0, 0, 0});
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int scan = 0; scan < 5; ++scan) store.waitForWindow(w, std::chrono::milliseconds(300));
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    EXPECT_LT(s, 0.25) << "waitForWindow waited for a chunk that keeps failing";
+    EXPECT_LE(reads.load(), 2) << "the failing file was re-read on every reconcile";
+    EXPECT_EQ(log->errors.load(), 1) << "one report per failure streak, not one per attempt";
+    EXPECT_EQ(store.resident(c), nullptr);
+    failing = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!store.resident(c) && std::chrono::steady_clock::now() < deadline) {
+      store.waitForWindow(w, std::chrono::milliseconds(100));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_NE(store.resident(c), nullptr) << "never loaded after the file became readable";
+    EXPECT_EQ(store.resident(c)->grid->activeCellsCount(), randomGrid(g, c, 500, 3)->activeCellsCount());
+  }
 }

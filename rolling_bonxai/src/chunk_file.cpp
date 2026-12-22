@@ -281,6 +281,7 @@ LoadResult ChunkFiles::load(const ChunkCoord& c) const
   const std::string p = path(c);
 
   std::string data;
+  bool oversized = false;
   {
     if (fail("read")) {
       r.status = LoadStatus::IoError;
@@ -305,7 +306,10 @@ LoadResult ChunkFiles::load(const ChunkCoord& c) const
       ::close(fd);
       return r;
     }
-    data.resize(size_t(st.st_size));
+    // checked before allocating: a garbage file of any size must not be read whole
+    const uint64_t dim = uint64_t(geo_.dim());
+    oversized = uint64_t(st.st_size) > kHeaderSize + dim * dim * dim * kCellSize;
+    if (!oversized) data.resize(size_t(st.st_size));
     size_t done = 0;
     while (done < data.size()) {
       const ssize_t n = ::read(fd, &data[done], data.size() - done);
@@ -335,6 +339,7 @@ LoadResult ChunkFiles::load(const ChunkCoord& c) const
     return std::move(r);
   };
 
+  if (oversized) return quarantine("larger than any chunk file can be");
   if (data.size() < kHeaderSize || std::memcmp(data.data(), kMagic, sizeof(kMagic)) != 0) {
     return quarantine("not a chunk file or truncated header");
   }
