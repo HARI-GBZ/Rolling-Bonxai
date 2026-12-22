@@ -1,6 +1,7 @@
 #include "rolling_bonxai/chunk_file.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -157,6 +158,11 @@ ChunkFiles::ChunkFiles(std::string folder, const ChunkGeometry& geo, FaultHook f
     : folder_(std::move(folder)), geo_(geo), fault_(std::move(fault))
 {}
 
+ChunkFiles::~ChunkFiles()
+{
+  if (lock_fd_ >= 0) ::close(lock_fd_);  // releases the folder lock
+}
+
 std::string ChunkFiles::open()
 {
   // A folder of the old engine (<coord>/<coord>.chunk, no MAP_INFO) is refused before anything is written into it:
@@ -175,6 +181,19 @@ std::string ChunkFiles::open()
     }
   }
   fs::create_directories(folder_);
+  // one map per folder: a second one would overwrite our chunks and delete our live temp files below
+  if (lock_fd_ < 0) {
+    const std::string lock_path = folder_ + "/LOCK";
+    lock_fd_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd_ < 0) throw std::runtime_error("cannot open " + lock_path + ": " + std::strerror(errno));
+    if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+      const int e = errno;
+      ::close(lock_fd_);
+      lock_fd_ = -1;
+      throw std::runtime_error("chunk folder " + folder_ + " is in use by another map (" + lock_path + " is locked: " +
+                               std::strerror(e) + ")");
+    }
+  }
   for (const auto& entry : fs::directory_iterator(folder_)) {
     // a temp file is never the current version of a chunk: it is what a crash left before its rename
     if (entry.path().filename().string().find(".tmp.") != std::string::npos) {

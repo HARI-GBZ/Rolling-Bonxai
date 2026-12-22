@@ -46,8 +46,12 @@ class ChunkFiles
 {
 public:
   ChunkFiles(std::string folder, const ChunkGeometry& geo, FaultHook fault = {});
+  ~ChunkFiles();
+  ChunkFiles(const ChunkFiles&) = delete;
+  ChunkFiles& operator=(const ChunkFiles&) = delete;
 
-  /// Creates the folder, removes temp files left by a crash, and checks (or writes, like a chunk: temp file, fsync,
+  /// Locks the folder (flock on <folder>/LOCK, held until destruction; a second user gets std::runtime_error),
+  /// creates the folder, removes temp files left by a crash, and checks (or writes, like a chunk: temp file, fsync,
   /// rename) the folder's MAP_INFO. Throws std::runtime_error if the folder belongs to a map with another format,
   /// voxel size or chunk size, or that holds a map of the old engine (<coord>/<coord>.chunk). Returns a warning to log ("" if none), e.g. when a torn MAP_INFO was rewritten.
   std::string open();
@@ -67,6 +71,7 @@ private:
   std::string folder_;
   ChunkGeometry geo_;
   FaultHook fault_;
+  int lock_fd_{-1};
 };
 
 uint32_t crc32(const void* data, size_t size, uint32_t crc = 0);

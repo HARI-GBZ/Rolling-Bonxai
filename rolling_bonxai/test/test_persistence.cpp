@@ -175,10 +175,12 @@ TEST(ChunkFile, TornMapInfoIsRewritten)
       }
       fs::create_directories(dir.path);
       writeFile(dir.path + "/MAP_INFO", torn);
-      ChunkFiles files(dir.path, g);
-      std::string warning;
-      EXPECT_NO_THROW(warning = files.open()) << "torn MAP_INFO '" << torn << "', chunk " << with_chunk;
-      EXPECT_FALSE(warning.empty()) << "a rewritten MAP_INFO is reported";
+      {
+        ChunkFiles files(dir.path, g);
+        std::string warning;
+        EXPECT_NO_THROW(warning = files.open()) << "torn MAP_INFO '" << torn << "', chunk " << with_chunk;
+        EXPECT_FALSE(warning.empty()) << "a rewritten MAP_INFO is reported";
+      }
       ChunkFiles again(dir.path, g);
       EXPECT_EQ(again.open(), "") << "MAP_INFO was not rewritten";
       if (with_chunk) {
@@ -225,6 +227,26 @@ TEST(ChunkFile, OldFormatFolderIsRefused)
   fs::create_directories(dir.path + "/notes");
   ChunkFiles(dir.path, g).open();
   EXPECT_NO_THROW(ChunkFiles(dir.path, g).open());
+}
+
+// Two maps on one folder would overwrite each other's chunks, and the second one's start would delete the first
+// one's temp files. The second user of a folder is refused (flock on <folder>/LOCK) and changes nothing.
+TEST(ChunkFile, SecondUserOfAFolderIsRefused)
+{
+  TmpDir dir("lock");
+  ChunkGeometry g(0.1, 5.0);
+  const ChunkCoord c(0, 0, 0);
+  {
+    ChunkFiles first(dir.path, g);
+    first.open();
+    const std::string live_tmp = first.path(c) + ".tmp.999.0";
+    writeFile(live_tmp, "the first map's temp file, being written");
+    ChunkFiles second(dir.path, g);
+    EXPECT_THROW(second.open(), std::runtime_error);
+    EXPECT_TRUE(fs::exists(live_tmp)) << "the second user deleted the first one's temp file";
+  }
+  ChunkFiles later(dir.path, g);
+  EXPECT_NO_THROW(later.open()) << "the lock is released when the first user goes away";
 }
 
 // Fault injection: whichever step of a save fails, the previous file is still there, complete, and loads with the
