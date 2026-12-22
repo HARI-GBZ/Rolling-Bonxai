@@ -190,7 +190,7 @@ The parameter files (`rolling_bonxai_ros/params/rolling_bonxai_params.yaml`, `bo
 |---|---|---|
 | `occupancy.resolution` | 0.1 m (both mappers) | Practical for 200–300 m outdoor scenes |
 | `sensor_model.max_range` | 9 m (both) | Equals Rolling Bonxai's guaranteed reach, see below |
-| `chunk_size` / `radius` / `hysteresis_ratio` | 5 m / 2 / 0.2 | `(2 − 0.2) × 5 = 9 m = max_range`: no endpoint ever lands outside the loaded chunks |
+| `chunk_size` / `radius` / `hysteresis_ratio` | 5 m / 2 / 0.2 | Guaranteed reach `(2 × 50 − 10 − 1) × 0.1 = 8.9 m`, 0.1 m short of `max_range` (the map warns at start); radius 3 gives 13.9 m |
 | z filters | ±100 m (off) | Hospital and ForestEnv change height by 11–14 m |
 | `stats.publish_occupied_voxels` | false (both) | Building the voxel cloud runs on the mapping thread and would distort CPU profiles |
 | Bonxai `server.cleanup_interval_sec` | `1000000000.0` (off) | Rolling Bonxai has no periodic cleanup. Write it out in full: ROS reads `1.0e9` as a string and the node fails to load. |
@@ -267,7 +267,7 @@ These parameters control the Bayesian occupancy update. All probability values a
 
 | Parameter | Type | Default | Unit / Significance |
 |-----------|------|---------|---------------------|
-| `rolling.loading_policy.name` | string | `"neighbourhood"` | **Unitless string.** Selects the chunk management strategy: `"neighbourhood"` (or `"neighborhood"`), `"planar"`, `"temporal"`. Any other value logs a warning and falls back to neighbourhood. |
+| `rolling.loading_policy.name` | string | `"neighbourhood"` | **Unitless string.** Selects the window shape: `"neighbourhood"` (or `"neighborhood"`) or `"planar"`. Any other value (including the former `"temporal"`) is rejected at start. |
 
 **Neighbourhood Policy** (`rolling.loading_policy.neighborhood.*`):
 
@@ -277,7 +277,7 @@ These parameters control the Bayesian occupancy update. All probability values a
 
 **Planar Policy** (`rolling.loading_policy.planar.*`):
 
-Loads chunks within `neighborhood.radius` horizontally and within the `z_min`/`z_max` layers vertically. `radius` also caps the vertical range (the check is a 3D Chebyshev distance), so the layers actually loaded are at most `min(z_min, radius)` below and `min(z_max, radius)` above the robot: planar can only trim the neighbourhood vertically, never extend it.
+Loads chunks within `neighborhood.radius` horizontally and within the `z_min`/`z_max` layers vertically (`radius` applies to x and y only). With `use_relative=false` the z rows are fixed, so the window gives no reach guarantee in z.
 
 | Parameter | Type | Default | Unit / Significance |
 |-----------|------|---------|---------------------|
@@ -285,7 +285,7 @@ Loads chunks within `neighborhood.radius` horizontally and within the `z_min`/`z
 | `planar.z_max` | int | `3` | **Unitless (chunks).** Under `use_relative=false`: maximum absolute Z chunk coordinate. Under `use_relative=true`: number of chunk layers *above* the robot to keep loaded (must be ≥ 0). |
 | `planar.use_relative` | bool | `false` | **Unitless boolean.** If `true`, `z_min` and `z_max` are relative offsets from the robot's current Z chunk rather than absolute chunk coordinates. Recommended for ground robots that operate at varying elevations. |
 
-**Temporal Policy** (`rolling.loading_policy.temporal.*`):
+**Temporal Policy** (`rolling.loading_policy.temporal.*`): not supported since the rewrite (the map rejects the name). The parameters below are read and ignored.
 
 | Parameter | Type | Default | Unit / Significance |
 |-----------|------|---------|---------------------|
@@ -337,7 +337,6 @@ Loads chunks within `neighborhood.radius` horizontally and within the `z_min`/`z
 | Ground robot (flat indoor) | `planar` | `radius=1, z_min=0, z_max=1, use_relative=true` |
 | Ground robot (variable elevation) | `planar` | `radius=2, z_min=1, z_max=1, use_relative=true` |
 | Fast robot (>3 m/s) | `neighbourhood` | `radius=2` or `3` |
-| Dynamic outdoor environment | `temporal` | `radius=2, max_age_s=300, age_weightage=0.3` |
 
 **Radius sizing formula:**
 
@@ -349,7 +348,6 @@ For example: 4 m/s robot, 1.5 s reaction, 5 m chunks → `ceil(4 × 1.5 / 5) = c
 
 **Sizing the vertical layers (planar):**
 
-- Keep `z_min` and `z_max` ≤ `radius`; larger values have no effect (see the planar policy above).
 - A sensor sees `max_range × sin(vertical FOV / 2)` above and below itself. One layer each way covers that whenever it is smaller than `chunk_size`. For example, a ±15° LiDAR at 9 m range sees ±2.3 m, so one layer each way covers it with 5 m chunks.
-- For reach to stay ahead of the robot, keep `(radius − hysteresis_ratio) × chunk_size ≥ max_range`. Endpoints that land outside the loaded chunks are dropped, together with their whole ray.
+- For reach to stay ahead of the robot, the window must cover the range: with `D = chunk_size / resolution` voxels and `m = hysteresis_ratio × D`, `radius × D ≥ m + ceil(max_range / resolution) + 1` (the map computes this as `getWindow().guaranteedRange()` and warns at start). Endpoints and ray voxels outside the resident chunks are dropped and counted (`getCounters()`).
 - On the TartanGround ground-robot runs, neighbourhood with radius 2 kept 125 chunks loaded, but scans never reached the top and bottom layers (50 of the 125 chunks; checked on every 10th scan of all five routes). Planar with `z_min=1, z_max=1` would keep 75 chunks with the same coverage.

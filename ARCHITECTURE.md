@@ -20,25 +20,40 @@ Rolling Bonxai is organized into a layered package hierarchy. `bonxai_core` (ext
 
 ### `rolling_bonxai` — The Rolling Engine
 
-`rolling_bonxai` implements the chunking and rolling-window logic. It is composed of six collaborating subsystems:
+`rolling_bonxai` keeps a window of chunks around the sensor in memory and the rest on disk. Its rules are chosen so that the
+known failure classes cannot happen by construction (design notes: `voxel_key.hpp`, `window.hpp`, `chunk_store.hpp`,
+`chunk_file.hpp` headers):
 
-**`ChunkCoordinateSystem`** defines a center-origin spatial grid where chunk (0,0,0) is centered at world-origin (0,0,0). It converts between world positions (meters), voxel coordinates (`Bonxai::CoordT`), and chunk coordinates (`ChunkCoord`), and provides neighbor enumeration and boundary-distance queries used by the other subsystems.
+**Keys (`voxel_key.hpp`).** A point becomes the voxel key `floor(p / res)` once. The chunk that owns a key is
+`floor_div(key, D)` with `D = round(chunk_size / res)` voxels; chunk `c` owns keys `[c*D, (c+1)*D)` (corner aligned).
+Only integers decide ownership. A `Cell` is 4 bytes: 28 bits of log-odds and 4 bits of per-scan marks that are always zero
+between scans.
 
-**`TransitionManager`** runs a 5-state machine (UNINITIALIZED → STABLE_SOURCE → HYSTERESIS_SOURCE → HYSTERESIS_NEXT → STABLE_NEXT) that prevents thrashing at chunk boundaries. A chunk transition is only confirmed — and a load/evict cycle only triggered — when the robot has penetrated `hysteresis_ratio × chunk_size` meters into the geometrically new chunk. Large position jumps (>1 chunk) bypass hysteresis to handle localization resets.
+**Scan integration (`RollingOccupancyMap::integrate`).** The semantics of upstream Bonxai's `ProbabilisticMap`: mark every
+endpoint voxel (a hit wins over a max-range miss), walk one ray per distinct endpoint voxel and give each unmarked voxel one
+miss, then apply one hit or miss per endpoint voxel and clear the marks. Every touched voxel gets exactly one update per
+scan, whatever the order of the points. Rays: exact Amanatides & Woo (default) or the original Bresenham walk (`ray.hpp`).
 
-**`ChunkLoadingPolicy`** is a pure-virtual interface with three built-in implementations: `NeighborhoodPolicy` (3D Chebyshev ball), `PlanarNeighborhoodPolicy` (horizontal ball + vertical Z range, for ground robots), and `TemporalNeighborhoodPolicy` (neighborhood filtered by chunk age). Policies answer two questions per candidate chunk: *should it be loaded?* and *what priority should it have in the load queue?*
+**Window (`window.hpp`).** A box of chunks around a reference chunk. Each axis moves on its own when the sensor leaves the
+reference chunk widened by `hysteresis_ratio * D` voxels. `guaranteedRange()` is the range the window always covers:
+`radius * D >= margin + ceil(range / res) + 1`; the constructor warns when it is below `sensor_max_range`.
 
-**`ManagedChunk`** owns a `unique_ptr<OccupancyMap>` for one spatial chunk and tracks a thread-safe `is_dirty_` flag. Accessing the map via `getMutableMap()` automatically marks it dirty. When a chunk is evicted, `transferMapOwnership()` extracts the underlying `VoxelGrid` for serialization without an extra copy.
+**Chunk lifecycle (`chunk_store.hpp`).** Chunks are Loading, Resident or Saving, changed only by the mapping thread; I/O
+threads run self-contained load and save jobs. A load is issued only for an absent chunk and a chunk becomes absent only
+after its save finished, so a load never reads an outdated file. Failed saves keep the data and retry; failed loads leave
+the file alone and retry; the destructor saves everything.
 
-**`FileStorageBackend`** handles on-disk persistence. Each chunk occupies its own subdirectory (`<base_dir>/<x>_<y>_<z>/`) containing a binary `.chunk` file (Bonxai serialization format) and a YAML `.timestamp` file recording creation, modification, and access times plus access count. The backend is designed to be called from worker threads — since each chunk maps to a different file, concurrent access to different chunks is safe.
+**Chunk files (`chunk_file.hpp`).** `<folder>/c_<x>_<y>_<z>.rbc`: a header (magic, version, voxel size, chunk size, key,
+cell count, CRCs) and the sorted cells. Written to a temp file, fsynced, renamed, folder fsynced. Damaged files are moved
+aside as `.corrupt`. `MAP_INFO` refuses a folder of another voxel or chunk size.
 
-**`AsyncChunkManager`** owns the `FileStorageBackend` and two thread pools: a priority queue of load workers (higher-priority chunks load first) and a FIFO queue of save workers. Load requests return `std::future<unique_ptr<OccupancyMap>>`; the main thread polls futures non-blockingly each update cycle via `pollPendingLoads()`. Duplicate load requests are rejected at two layers: the caller checks `active_chunks_` and `pending_loads_`, and the manager checks its internal `pending_loads_` map.
-
-**`RollingOccupancyMap`** is the main orchestrator. Each call to `insertPointCloud()` performs two phases. In the *occupancy update* phase, it converts all points to `Eigen::Vector3d`, classifies each as hit or miss, dispatches endpoints to the correct active chunk, and ray-traces each ray across chunk boundaries using a boundary-check optimization (6 integer comparisons per voxel, chunk recomputed only on crossing). In the *rolling update* phase, it polls pending load futures, evaluates the `TransitionManager`, and — if a transition is triggered — calls `performTransition()` to issue async loads for desired chunks and async saves for evicted dirty chunks.
-
----
+**`RollingOccupancyMap`** ties these together: each `insertPointCloud()` moves the window, reconciles the store (or waits
+for the window with `wait_for_window`), then integrates the scan.
 
 ## Data Flow Diagram
+
+> The diagram below shows the engine before the rewrite (TransitionManager, policies, AsyncChunkManager); the data flow
+> through the ROS server is unchanged.
 
 The diagram below traces data from the incoming point cloud all the way to disk. Each node states the method and source file where that step lives.
 
@@ -134,15 +149,12 @@ flowchart TD
 | Method(s) in diagram | File |
 |----------------------|------|
 | `pointcloudCallback()` | `rolling_bonxai_ros/src/rolling_bonxai_server.cpp` |
-| `insertPointCloud()`, `updateOccupancy()`, `updateRolling()`, `pollPendingLoads()`, `performTransition()` | `rolling_bonxai/src/rolling_occupancy_map.cpp` |
-| `RayIterator()` | `bonxai_map/include/bonxai_map/occupancy_map.hpp` |
-| `addHitPoint()`, `addMissPoint()`, `updateFreeCellsPreRayTrace()` | `bonxai_map/src/occupancy_map.cpp` |
-| `TransitionManager::shouldTriggerTransition()` | `rolling_bonxai/src/transition_manager.cpp` |
-| `ChunkLoadingPolicy::shouldLoad()`, `shouldEvict()` | `rolling_bonxai/src/chunk_loading_policies.cpp` |
-| `PolicyContext` definition | `rolling_bonxai/include/rolling_bonxai/chunk_loading_policy_interface.hpp` |
-| `AsyncChunkManager::loadAsync()`, `saveAsync()`, `loadWorkerLoop()`, `saveWorkerLoop()` | `rolling_bonxai/src/async_chunk_manager.cpp` |
-| `FileStorageBackend::load()`, `save()` | `rolling_bonxai/src/file_storage_backend.cpp` |
-| `ManagedChunk` dirty tracking | `rolling_bonxai/src/common.cpp` |
+| `insertScan()`, `integrate()` | `rolling_bonxai/src/rolling_occupancy_map.cpp` |
+| `exactRay()`, `bresenhamRay()` | `rolling_bonxai/include/rolling_bonxai/ray.hpp` |
+| `ChunkGeometry`, `floorDiv()` | `rolling_bonxai/include/rolling_bonxai/voxel_key.hpp` |
+| `Window::update()`, `guaranteedRange()` | `rolling_bonxai/include/rolling_bonxai/window.hpp` |
+| `ChunkStore::reconcile()`, `flush()` | `rolling_bonxai/src/chunk_store.cpp` |
+| `ChunkFiles::save()`, `load()` | `rolling_bonxai/src/chunk_file.cpp` |
 | `publishStats()`, `publishChunkVisualization()` | `rolling_bonxai_ros/src/rolling_bonxai_server.cpp` |
 
 ---
@@ -151,11 +163,10 @@ flowchart TD
 
 Behaviour the code has today that users and contributors should know about. Performance hotspots and their proposed fixes are in [devlogs/2026-10-10/](devlogs/2026-10-10/).
 
-- **Rays whose endpoint lands outside the loaded chunks are dropped entirely**, including the free space they would have marked inside the window. Keep `(radius − hysteresis_ratio) × chunk_size ≥ max_range` so this can't happen; changing it would be an algorithm change.
-- **Chunks still loaded when the node shuts down are not saved.** The on-disk map is missing the area around where a run ended (up to 125 chunks with radius 2).
-- **Planar policy: `radius` also caps the vertical range.** `shouldLoad` checks a 3D Chebyshev distance, so `z_min`/`z_max` can only shrink the vertical extent, never extend it. `getDescription()` also miscounts layers in relative mode. Proposed fix: apply `radius` to x/y only.
-- **Ray-tracing buffers dominate Rolling Bonxai's memory.** `addMissPoint` appends every ray voxel to a list Rolling Bonxai never reads, and each loaded chunk keeps that list at its peak size: 70–90% of total memory in the published runs.
-- **Per-voxel chunk bookkeeping dominates Rolling Bonxai's CPU** (60–65%), and it traces a ray for every point instead of every unique endpoint voxel. See the Rolling Bonxai devlog.
+- **Endpoints outside the resident window are dropped (counted in `getCounters()`), and so are the ray voxels outside it.** With `guaranteedRange() >= max_range` this happens only while chunks are still loading; `wait_for_window` removes that too, at the cost of blocking.
+- **The on-disk map is not a snapshot.** Chunks are saved when they leave the window and at shutdown; a crash loses the updates of resident chunks since their last save. Call `flush()` periodically to bound that.
+- **Chunk files are not compressed and the folder grows with the distance driven** (10 bytes per stored cell).
+- **Old `.chunk` folders are not read** (new format `.rbc`). The temporal policy is not supported.
 - **Ignored parameters:** Rolling Bonxai reads `stats.quick_stats` and `server.cleanup_interval_sec` but doesn't use them. It always publishes quick stats, has no periodic cleanup, and has no verbose stats message. `base_frame_id` is unused by both mappers.
 - **Bonxai's 1 Hz stats walk the whole map** on the mapping thread, costing ~14–21% of its CPU on large maps, made worse by a software popcount (the build lacks `-mpopcnt`).
 - **`rolling_bonxai_ros/launch/zed2i_wrapper.launch.py` is a copy of the `bonxai_ros` one.** It loads `zed2i.yaml` from `bonxai_ros`, and its usage text names a launch file that doesn't exist. Untested.
