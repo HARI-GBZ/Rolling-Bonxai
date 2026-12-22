@@ -104,6 +104,13 @@ void RollingBonxaiServer::loadParameters()
 
   rolling_params_.asyncio.num_save_threads =
     static_cast<size_t>(declare_parameter<int>("rolling.asyncio.num_save_threads", 1));
+
+  // "exact": every voxel a ray crosses (default); "approximate": the original Bresenham walk
+  rolling_params_.ray_mode =
+    declare_parameter<std::string>("rolling.ray_mode", "exact") == "approximate" ?
+    RollingBonxai::RayMode::Approximate : RollingBonxai::RayMode::Exact;
+
+  rolling_params_.wait_for_window = declare_parameter<bool>("rolling.wait_for_window", false);
 }
 
 void RollingBonxaiServer::initLogger()

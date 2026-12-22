@@ -26,7 +26,7 @@ rolling_bonxai_server_node:
         hysteresis_ratio: 0.2 #[0.01,1.0]
 
       loading_policy:
-        name: "neighbourhood" # "planar","temporal" ##String
+        name: "neighbourhood" # or "planar" ("temporal" is not supported since the rewrite) ##String
         neighborhood:
           radius: 2 #int, used by all policies
         planar:
@@ -43,7 +43,9 @@ rolling_bonxai_server_node:
       asyncio:
         enable_io: true
         num_load_threads: 3 #int
-        num_save_threads: 1 #int
+        num_save_threads: 1 #int (load and save threads form one pool)
+      ray_mode: "exact" # "exact" (every crossed voxel) or "approximate" (Bresenham, the original walk)
+      wait_for_window: false # true: block each scan until the window is loaded (deterministic, can stall)
 
     server:
       cleanup_interval_sec: 120.0
