@@ -756,3 +756,35 @@ TEST(ChunkStore, ThrowingSubmitLeavesNoChunkStuck)
     }
   }
 }
+
+// A chunk that cannot be read, at the edge of a window that moves back and forth: leaving and re-entering the window
+// must not reset its retry delay (re-reading the file each time) or report it again. What is remembered for chunks
+// outside the window stays bounded while the window moves on over more unreadable chunks.
+TEST(ChunkStore, FailedChunkKeepsItsBackoffOutsideTheWindow)
+{
+  TmpDir dir("failedreenter");
+  ChunkGeometry g(0.1, 2.0);
+  auto log = std::make_shared<CountLogger>();
+  std::atomic<int> reads{0};
+  auto cfg = storeCfg(1, [&](const char* op) {
+    if (std::string(op) != "read") return false;
+    ++reads;
+    return true;
+  });
+  cfg.retry_backoff = std::chrono::seconds(30);
+  ChunkStore store(dir.path, g, cfg, log);
+  Window w(g, WindowShape{0, 0, 0, 0}, 0.0);
+  for (int i = 0; i < 20; ++i) {
+    w.update(Key{0, 0, 0});
+    ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(5)));
+    w.update(Key{g.dim(), 0, 0});
+    ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(5)));
+  }
+  EXPECT_EQ(reads.load(), 2) << "each re-entry re-read a chunk that is waiting out its retry delay";
+  EXPECT_EQ(log->errors.load(), 2) << "one report per chunk, not one per re-entry";
+  for (int x = 2; x < 50; ++x) {
+    w.update(Key{x * g.dim(), 0, 0});
+    ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(5)));
+    ASSERT_LE(store.failedCount(), 2 * w.chunkCount()) << "failed chunks outside the window are not bounded";
+  }
+}

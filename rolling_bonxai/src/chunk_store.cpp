@@ -206,10 +206,6 @@ void ChunkStore::apply(Result& r)
                            (r.error.empty() ? "" : " " + r.error) +
                            "; the file is left alone, scans skip the chunk, retrying with a growing delay");
       }
-      if (!s.wanted) {
-        slots_.erase(it);
-        return;
-      }
       s.state = State::Failed;  // nothing is created in its place, so nothing can be saved over the file
       s.retry_at = std::chrono::steady_clock::now() + retryDelay(cfg_.retry_backoff, s.load_failures);
       return;
@@ -285,11 +281,8 @@ void ChunkStore::reconcile(const Window& window)
     Slot& s = it->second;
     s.wanted = window.contains(it->first);
     if (s.state == State::Failed) {
-      if (!s.wanted) {
-        it = slots_.erase(it);
-        continue;
-      }
-      if (now >= s.retry_at) {
+      // kept (not retried) outside the window, so coming back neither resets its delay nor reports it again
+      if (s.wanted && now >= s.retry_at) {
         submit(Job{false, it->first, nullptr, {}});
         s.state = State::Loading;
       }
@@ -309,6 +302,18 @@ void ChunkStore::reconcile(const Window& window)
       }
     }
     ++it;
+  }
+
+  // failed chunks remembered outside the window: at most the window's chunk count, the ones due soonest are forgotten
+  std::vector<decltype(slots_)::iterator> outside;
+  for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+    if (it->second.state == State::Failed && !it->second.wanted) outside.push_back(it);
+  }
+  if (outside.size() > window.chunkCount()) {
+    const auto forget = outside.end() - long(window.chunkCount());
+    std::nth_element(outside.begin(), forget, outside.end(),
+                     [](auto a, auto b) { return a->second.retry_at < b->second.retry_at; });
+    for (auto it = outside.begin(); it != forget; ++it) slots_.erase(*it);
   }
 
   // loads still queued for chunks that left the window are cancelled, so a fast drive does not build a backlog

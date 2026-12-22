@@ -9,7 +9,8 @@
 //      (I/O error or        |                                               +-- wanted again: Resident (same grid)
 //      incompatible file)   |
 //                 v         | retry due (delay doubles per failure, up to 60 s)
-//               Failed -----+    unwanted: drop. The file is never touched; scans skip the chunk meanwhile.
+//               Failed -----+    The file is never touched; scans skip the chunk meanwhile. Unwanted: kept, not
+//                                retried, so re-entering keeps its delay (at most the window's chunk count of these).
 //
 // A failed save keeps the chunk in memory (Saving, not in flight) and is retried after the same growing delay, or
 // at once by flush(); if the window wants the chunk back first, it becomes Resident again (still dirty).
@@ -129,6 +130,7 @@ public:
   size_t residentCount() const { return count(State::Resident); }
   size_t loadingCount() const { return count(State::Loading); }
   size_t savingCount() const { return count(State::Saving); }
+  /// chunks that could not be loaded, in the window or just outside it (see the diagram)
   size_t failedCount() const { return count(State::Failed); }
   /// chunks that left the window and are not on disk yet (being written, or waiting to retry a failed save)
   size_t pendingSaveCount() const { return savingCount(); }
