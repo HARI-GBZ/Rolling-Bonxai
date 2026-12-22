@@ -439,3 +439,27 @@ TEST(Rolling, BadHysteresisIsRejected)
     EXPECT_NO_THROW(RollingOccupancyMap(p, log)) << h;
   }
 }
+
+// A hit and a clipped max-range miss that end in the same voxel in one scan: the voxel gets the hit, once,
+// whichever point comes first.
+TEST(Rolling, HitBeatsMaxRangeMissInTheSameVoxel)
+{
+  const Vec o(0.05, 0.05, 0.05);
+  const Vec hit(0.05 + 8.97, 0.05, 0.05);   // 8.97 m: a hit in voxel x = 90
+  const Vec far(0.05 + 20.0, 0.05, 0.05);   // clipped to 9.0 m: a miss in the same voxel
+  for (bool hit_first : {true, false}) {
+    SCOPED_TRACE(hit_first);
+    TmpDir dir("hitmiss");
+    auto log = std::make_shared<NullLogger>();
+    RollingOccupancyMap m(params(dir.path), log);
+    const auto& g = m.getGeometry();
+    ASSERT_EQ(g.voxelOf(hit.x(), hit.y(), hit.z()), g.voxelOf(o.x() + 9.0, o.y(), o.z()));
+    std::vector<Vec> pts = hit_first ? std::vector<Vec>{hit, far} : std::vector<Vec>{far, hit};
+    m.insertPointCloud(pts, o, Vec(0, 0, 0), 9.0);
+    const Cells c = cellsOf(m);
+    const Key k = g.voxelOf(hit.x(), hit.y(), hit.z());
+    ASSERT_EQ(c.count({k.x, k.y, k.z}), 1u);
+    EXPECT_EQ(c.at({k.x, k.y, k.z}), kUnknownLogOdds + options().prob_hit_log);
+    EXPECT_TRUE(m.isOccupied(hit));
+  }
+}
