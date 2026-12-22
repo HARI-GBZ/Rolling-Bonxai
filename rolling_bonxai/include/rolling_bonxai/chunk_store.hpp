@@ -1,0 +1,159 @@
+#pragma once
+
+// Chunk lifecycle. One owner: the thread that calls reconcile()/resident() (the mapping thread) is the only one that
+// reads or changes chunk state. I/O threads only receive self-contained jobs and send back results:
+//
+//   (absent) --want--> Loading --load done--> Resident --unwant, dirty--> Saving --save done--> (absent)
+//                         |                       |                         |  ^
+//                         +--unwanted: drop       +--unwant, clean: drop    |  +-- save failed: retried, data kept
+//                                                                           +-- wanted again: Resident (same grid)
+//
+// A load is only issued for an absent chunk, and a chunk becomes absent only after its save has finished, so a
+// load can never read a file older than the chunk's last save. While Saving, the grid is shared read-only with the
+// writer and the map does not touch it (resident() returns nullptr), so no lock protects the cells.
+
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "rolling_bonxai/chunk_file.hpp"
+#include "rolling_bonxai/logger.hpp"
+#include "rolling_bonxai/window.hpp"
+
+namespace RollingBonxai
+{
+
+struct ChunkStoreConfig
+{
+  bool enable_io{true};      ///< false: memory only, chunks that leave the window are dropped
+  size_t io_threads{2};      ///< 0: every load and save runs inline on the calling thread
+  size_t max_pending_saves{0};  ///< saves in flight before reconcile() waits; 0 = the window's chunk count
+  FaultHook fault;           ///< test hook, see chunk_file.hpp
+};
+
+struct ChunkStoreCounters
+{
+  uint64_t loads{0};
+  uint64_t saves{0};
+  uint64_t save_failures{0};
+  uint64_t load_io_errors{0};
+  uint64_t quarantined{0};
+  uint64_t incompatible{0};
+};
+
+class ChunkStore
+{
+public:
+  struct Resident
+  {
+    std::shared_ptr<Grid> grid;
+    Grid::Accessor acc;
+    bool dirty{false};
+    explicit Resident(std::shared_ptr<Grid> g) : grid(std::move(g)), acc(grid->createAccessor()) {}
+  };
+
+  ChunkStore(const std::string& folder, const ChunkGeometry& geo, ChunkStoreConfig cfg, Logger::SharedPtr logger);
+  /// Saves every dirty chunk and waits for all I/O.
+  ~ChunkStore();
+
+  ChunkStore(const ChunkStore&) = delete;
+  ChunkStore& operator=(const ChunkStore&) = delete;
+
+  /// The resident chunk, or nullptr (absent, loading or saving).
+  Resident* resident(const ChunkCoord& c)
+  {
+    auto it = slots_.find(c);
+    return (it != slots_.end() && it->second.state == State::Resident) ? &*it->second.chunk : nullptr;
+  }
+  const Resident* resident(const ChunkCoord& c) const
+  {
+    auto it = slots_.find(c);
+    return (it != slots_.end() && it->second.state == State::Resident) ? &*it->second.chunk : nullptr;
+  }
+
+  /// Applies finished I/O, then makes the wanted set equal to the window: loads what is missing, saves or drops
+  /// what left it.
+  void reconcile(const Window& window);
+
+  /// reconcile() until every chunk of the window is resident (or the timeout passes).
+  bool waitForWindow(const Window& window, std::chrono::milliseconds timeout);
+
+  /// Writes every dirty resident chunk (they stay resident) and waits for all I/O in flight.
+  /// Returns false if a save failed (the data stays in memory and dirty).
+  bool flush();
+
+  template <class F>
+  void forEachResident(F&& f) const
+  {
+    for (const auto& [c, s] : slots_) {
+      if (s.state == State::Resident) f(c, *s.chunk);
+    }
+  }
+  template <class F>
+  void forEachLoading(F&& f) const
+  {
+    for (const auto& [c, s] : slots_) {
+      if (s.state == State::Loading) f(c);
+    }
+  }
+
+  size_t residentCount() const { return count(State::Resident); }
+  size_t loadingCount() const { return count(State::Loading); }
+  size_t savingCount() const { return count(State::Saving); }
+  const ChunkStoreCounters& counters() const { return counters_; }
+
+private:
+  enum class State { Loading, Resident, Saving };
+  struct Slot
+  {
+    State state{State::Loading};
+    bool wanted{true};
+    bool retry_save{false};
+    std::unique_ptr<Resident> chunk;  // set while Resident or Saving
+  };
+  struct Job
+  {
+    bool save{false};
+    ChunkCoord key;
+    std::shared_ptr<const Grid> grid;  // save only
+  };
+  struct Result
+  {
+    bool save{false};
+    ChunkCoord key;
+    bool ok{false};
+    LoadResult load;
+    std::string error;
+  };
+
+  size_t count(State s) const;
+  void submit(Job job);
+  Result run(const Job& job) const;
+  void worker();
+  void applyResults(bool wait_for_one);
+  void apply(Result& r);
+  void startSave(const ChunkCoord& c, Slot& s);
+
+  ChunkGeometry geo_;
+  ChunkStoreConfig cfg_;
+  Logger::SharedPtr logger_;
+  ChunkFiles files_;
+  std::unordered_map<ChunkCoord, Slot, ChunkCoordHash> slots_;
+  ChunkStoreCounters counters_;
+  size_t in_flight_{0};
+
+  std::mutex mutex_;
+  std::condition_variable job_cv_, result_cv_;
+  std::deque<Job> jobs_;
+  std::deque<Result> results_;
+  bool stop_{false};
+  std::vector<std::thread> threads_;
+};
+
+}  // namespace RollingBonxai

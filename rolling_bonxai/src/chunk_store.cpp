@@ -1,0 +1,273 @@
+#include "rolling_bonxai/chunk_store.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace RollingBonxai
+{
+
+namespace
+{
+std::string name(const ChunkCoord& c)
+{
+  return "(" + std::to_string(c.x) + "," + std::to_string(c.y) + "," + std::to_string(c.z) + ")";
+}
+}  // namespace
+
+ChunkStore::ChunkStore(const std::string& folder, const ChunkGeometry& geo, ChunkStoreConfig cfg,
+                       Logger::SharedPtr logger)
+    : geo_(geo), cfg_(std::move(cfg)), logger_(std::move(logger)), files_(folder, geo, cfg_.fault)
+{
+  if (cfg_.enable_io) {
+    files_.open();
+    for (size_t i = 0; i < cfg_.io_threads; ++i) threads_.emplace_back([this] { worker(); });
+  }
+}
+
+ChunkStore::~ChunkStore()
+{
+  if (cfg_.enable_io && !flush()) {
+    logger_->log_error("[RollingBonxai]: some chunks could not be saved at shutdown; their data is lost");
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stop_ = true;
+  }
+  job_cv_.notify_all();
+  for (auto& t : threads_) t.join();
+}
+
+size_t ChunkStore::count(State st) const
+{
+  return size_t(std::count_if(slots_.begin(), slots_.end(), [st](const auto& kv) { return kv.second.state == st; }));
+}
+
+void ChunkStore::submit(Job job)
+{
+  ++in_flight_;
+  if (threads_.empty()) {
+    Result r = run(job);
+    job.grid.reset();
+    std::lock_guard<std::mutex> lock(mutex_);
+    results_.push_back(std::move(r));
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    jobs_.push_back(std::move(job));
+  }
+  job_cv_.notify_one();
+}
+
+ChunkStore::Result ChunkStore::run(const Job& job) const
+{
+  Result r;
+  r.save = job.save;
+  r.key = job.key;
+  try {
+    if (job.save) {
+      r.ok = files_.save(job.key, *job.grid, &r.error);
+    } else {
+      r.load = files_.load(job.key);
+      r.ok = true;
+    }
+  } catch (const std::exception& e) {  // bad_alloc and the like: report, never kill the worker
+    r.ok = false;
+    r.error = e.what();
+    r.load.status = LoadStatus::IoError;
+  }
+  return r;
+}
+
+void ChunkStore::worker()
+{
+  while (true) {
+    Job job;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      job_cv_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
+      if (jobs_.empty()) return;  // stop_ and nothing left
+      job = std::move(jobs_.front());
+      jobs_.pop_front();
+    }
+    Result r = run(job);
+    job.grid.reset();  // the map may reuse the grid as soon as it sees the result
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      results_.push_back(std::move(r));
+    }
+    result_cv_.notify_all();
+  }
+}
+
+void ChunkStore::applyResults(bool wait_for_one)
+{
+  std::deque<Result> batch;
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (wait_for_one) result_cv_.wait(lock, [this] { return !results_.empty(); });
+    batch.swap(results_);
+  }
+  for (auto& r : batch) {
+    --in_flight_;
+    apply(r);
+  }
+}
+
+void ChunkStore::apply(Result& r)
+{
+  auto it = slots_.find(r.key);
+  if (it == slots_.end()) {
+    throw std::logic_error("ChunkStore: result for an unknown chunk " + name(r.key));
+  }
+  Slot& s = it->second;
+  if (r.save) {
+    if (s.state != State::Saving) throw std::logic_error("ChunkStore: save result for a chunk that is not saving");
+    if (r.ok) {
+      ++counters_.saves;
+      if (s.wanted) {
+        s.state = State::Resident;
+        s.chunk->dirty = false;
+      } else {
+        slots_.erase(it);
+      }
+      return;
+    }
+    ++counters_.save_failures;
+    logger_->log_error("[RollingBonxai]: saving chunk " + name(r.key) + " failed: " + r.error +
+                       (s.wanted ? "; it stays in memory" : "; kept in memory, will retry"));
+    if (s.wanted) {
+      s.state = State::Resident;
+      s.chunk->dirty = true;
+    } else {
+      s.retry_save = true;
+    }
+    return;
+  }
+
+  if (s.state != State::Loading) throw std::logic_error("ChunkStore: load result for a chunk that is not loading");
+  switch (r.load.status) {
+    case LoadStatus::Loaded:
+    case LoadStatus::Missing:
+      ++counters_.loads;
+      break;
+    case LoadStatus::Quarantined:
+      ++counters_.loads;
+      ++counters_.quarantined;
+      logger_->log_error("[RollingBonxai]: chunk " + name(r.key) + " was damaged: " + r.load.error +
+                         "; it starts empty");
+      break;
+    case LoadStatus::Incompatible:
+    case LoadStatus::IoError:
+      (r.load.status == LoadStatus::Incompatible ? counters_.incompatible : counters_.load_io_errors)++;
+      logger_->log_error("[RollingBonxai]: chunk " + name(r.key) + " could not be loaded: " + r.load.error +
+                         (r.error.empty() ? "" : " " + r.error) + "; will retry");
+      slots_.erase(it);  // absent again: the next reconcile asks for it once more, nothing is overwritten
+      return;
+  }
+  if (!s.wanted) {
+    slots_.erase(it);
+    return;
+  }
+  s.state = State::Resident;
+  s.chunk = std::make_unique<Resident>(std::shared_ptr<Grid>(std::move(r.load.grid)));
+}
+
+void ChunkStore::startSave(const ChunkCoord& c, Slot& s)
+{
+  s.state = State::Saving;
+  s.retry_save = false;
+  submit(Job{true, c, s.chunk->grid});
+}
+
+void ChunkStore::reconcile(const Window& window)
+{
+  applyResults(false);
+
+  for (auto it = slots_.begin(); it != slots_.end();) {
+    Slot& s = it->second;
+    s.wanted = window.contains(it->first);
+    if (!s.wanted && s.state == State::Resident) {
+      if (s.chunk->dirty && cfg_.enable_io) {
+        startSave(it->first, s);
+      } else {
+        it = slots_.erase(it);
+        continue;
+      }
+    } else if (s.state == State::Saving && s.retry_save) {
+      startSave(it->first, s);
+    }
+    ++it;
+  }
+
+  // loads still queued for chunks that left the window are cancelled, so a fast drive does not build a backlog
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto j = jobs_.begin(); j != jobs_.end();) {
+      auto it = j->save ? slots_.end() : slots_.find(j->key);
+      if (it != slots_.end() && !it->second.wanted) {
+        slots_.erase(it);
+        --in_flight_;
+        j = jobs_.erase(j);
+      } else {
+        ++j;
+      }
+    }
+  }
+
+  window.forEachChunk([&](const ChunkCoord& c) {
+    if (slots_.count(c)) return;
+    Slot& s = slots_[c];
+    if (!cfg_.enable_io) {
+      s.state = State::Resident;
+      s.chunk = std::make_unique<Resident>(std::make_shared<Grid>(geo_.resolution()));
+      return;
+    }
+    s.state = State::Loading;
+    submit(Job{false, c, nullptr});
+  });
+
+  // memory bound: chunks waiting to be written are not resident but still in memory
+  const size_t cap = cfg_.max_pending_saves ? cfg_.max_pending_saves : std::max<size_t>(1, window.chunkCount());
+  while (cfg_.enable_io && !threads_.empty() && savingCount() > cap && in_flight_ > 0) applyResults(true);
+  applyResults(false);
+}
+
+bool ChunkStore::waitForWindow(const Window& window, std::chrono::milliseconds timeout)
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (true) {
+    reconcile(window);
+    bool all = true;
+    window.forEachChunk([&](const ChunkCoord& c) { all = all && resident(c) != nullptr; });
+    if (all) return true;
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    if (in_flight_ > 0) {
+      std::unique_lock<std::mutex> lock(mutex_);
+      result_cv_.wait_until(lock, deadline, [this] { return !results_.empty(); });
+    }
+  }
+}
+
+bool ChunkStore::flush()
+{
+  if (!cfg_.enable_io) return true;
+  // a save that was already running when the caller asked may fail late: give every chunk a few attempts
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    applyResults(false);
+    for (auto& [c, s] : slots_) {
+      if ((s.state == State::Resident && s.chunk->dirty) || (s.state == State::Saving && s.retry_save)) {
+        startSave(c, s);
+      }
+    }
+    while (in_flight_ > 0) applyResults(!threads_.empty());
+    bool ok = true;
+    for (auto& [c, s] : slots_) {
+      ok = ok && !(s.state == State::Resident && s.chunk->dirty) && s.state != State::Saving;
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+}  // namespace RollingBonxai
