@@ -110,6 +110,8 @@ if(BUILD_TESTING)
     ament_add_gtest(${test_name} test/${test_name}.cpp TIMEOUT 600)
     target_link_libraries(${test_name} ${PROJECT_NAME})
   endforeach()
+  target_compile_definitions(test_core PRIVATE
+    SHIPPED_PARAMS="${CMAKE_CURRENT_SOURCE_DIR}/../rolling_bonxai_ros/params/rolling_bonxai_params.yaml")
 
 endif()
 

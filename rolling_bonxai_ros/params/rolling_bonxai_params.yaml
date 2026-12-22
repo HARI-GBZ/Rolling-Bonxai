@@ -12,7 +12,7 @@ rolling_bonxai_server_node:
       occupancy_threshold: 0.50
     
     sensor_model:
-      max_range: 9.0 # keep <= (radius - hysteresis_ratio) * chunk_size, or endpoints outside the loaded chunks are dropped
+      max_range: 9.0 # reach rule: keep <= (radius*D - round(hysteresis_ratio*D) - 1) * resolution, D = chunk_size/resolution (9.1 m here); the node warns at start if not
       hit: 0.7
       miss: 0.4
       min: 0.12
@@ -23,7 +23,7 @@ rolling_bonxai_server_node:
         chunk_size: 5.0 #double m
         
       transition_manager:
-        hysteresis_ratio: 0.2 #[0.01,1.0]
+        hysteresis_ratio: 0.15 #[0,1]; 0.15 keeps the reach rule for max_range 9.0 with radius 2 (0.2 covers only 8.9 m)
 
       loading_policy:
         name: "neighbourhood" # or "planar" ("temporal" is not supported since the rewrite) ##String

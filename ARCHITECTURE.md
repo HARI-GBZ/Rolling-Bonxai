@@ -36,7 +36,7 @@ scan, whatever the order of the points. Rays: exact Amanatides & Woo (default) o
 
 **Window (`window.hpp`).** A box of chunks around a reference chunk. Each axis moves on its own when the sensor leaves the
 reference chunk widened by `hysteresis_ratio * D` voxels. `guaranteedRange()` is the range the window always covers:
-`radius * D >= margin + ceil(range / res) + 1`; the constructor warns when it is below `sensor_max_range`.
+`radius * D >= margin + ceil(range / res) + 1` (mathematically `ceil(range / res)` suffices; the `+ 1` absorbs the floating-point rounding of endpoints clipped at max range); the constructor warns when it is below `sensor_max_range`.
 
 **Chunk lifecycle (`chunk_store.hpp`).** Chunks are Loading, Resident or Saving, changed only by the mapping thread; I/O
 threads run self-contained load and save jobs. A load is issued only for an absent chunk and a chunk becomes absent only

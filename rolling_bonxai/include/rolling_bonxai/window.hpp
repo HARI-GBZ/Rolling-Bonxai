@@ -9,10 +9,13 @@
 // their reference, so a slow axis can never hold back a fast one and no axis can lag more than `margin`.
 //
 // Coverage: the window spans [(ref_a - lo_a) * dim, (ref_a + hi_a + 1) * dim) on axis a. A point within
-// range r of the sensor has a voxel key within ceil(r / res) + 1 of s_a, and every voxel of the ray to it lies
-// between the two keys. So all of them are inside the window when, on every axis and side,
-//   radius_side * dim >= margin + ceil(r / res) + 1.
-// coversRange() checks exactly this; with it, no endpoint or ray voxel within range is ever outside the window.
+// range r of the sensor has a voxel key within ceil(r / res) of s_a (floor(a) - floor(b) < a - b + 1), and every
+// voxel of the ray to it lies between the two keys. So all of them are inside the window when, on every axis and
+// side, radius_side * dim >= margin + ceil(r / res). coversRange() asks for one voxel more:
+//   radius_side * dim >= margin + ceil(r / res) + 1,
+// because a max-range endpoint is clipped in floating point and can land one voxel beyond ceil(r / res)
+// (test Window.ClippedEndpointCanNeedTheExtraVoxel). With it, no endpoint or ray voxel within range is ever
+// outside the window.
 
 #include <algorithm>
 #include <cmath>

@@ -190,7 +190,7 @@ The parameter files (`rolling_bonxai_ros/params/rolling_bonxai_params.yaml`, `bo
 |---|---|---|
 | `occupancy.resolution` | 0.1 m (both mappers) | Practical for 200–300 m outdoor scenes |
 | `sensor_model.max_range` | 9 m (both) | Equals Rolling Bonxai's guaranteed reach, see below |
-| `chunk_size` / `radius` / `hysteresis_ratio` | 5 m / 2 / 0.2 | Guaranteed reach `(2 × 50 − 10 − 1) × 0.1 = 8.9 m`, 0.1 m short of `max_range` (the map warns at start); radius 3 gives 13.9 m |
+| `chunk_size` / `radius` / `hysteresis_ratio` | 5 m / 2 / 0.15 | Guaranteed reach `(2 × 50 − 8 − 1) × 0.1 = 9.1 m` ≥ `max_range` 9.0 m (with 0.2 it was 8.9 m and the map warned at start); radius 3 gives 14.1 m |
 | z filters | ±100 m (off) | Hospital and ForestEnv change height by 11–14 m |
 | `stats.publish_occupied_voxels` | false (both) | Building the voxel cloud runs on the mapping thread and would distort CPU profiles |
 | Bonxai `server.cleanup_interval_sec` | `1000000000.0` (off) | Rolling Bonxai has no periodic cleanup. Write it out in full: ROS reads `1.0e9` as a string and the node fails to load. |
@@ -349,5 +349,5 @@ For example: 4 m/s robot, 1.5 s reaction, 5 m chunks → `ceil(4 × 1.5 / 5) = c
 **Sizing the vertical layers (planar):**
 
 - A sensor sees `max_range × sin(vertical FOV / 2)` above and below itself. One layer each way covers that whenever it is smaller than `chunk_size`. For example, a ±15° LiDAR at 9 m range sees ±2.3 m, so one layer each way covers it with 5 m chunks.
-- For reach to stay ahead of the robot, the window must cover the range: with `D = chunk_size / resolution` voxels and `m = hysteresis_ratio × D`, `radius × D ≥ m + ceil(max_range / resolution) + 1` (the map computes this as `getWindow().guaranteedRange()` and warns at start). Endpoints and ray voxels outside the resident chunks are dropped and counted (`getCounters()`).
+- For reach to stay ahead of the robot, the window must cover the range: with `D = chunk_size / resolution` voxels and `m = round(hysteresis_ratio × D)`, `radius × D ≥ m + ceil(max_range / resolution) + 1` (the last voxel absorbs floating-point rounding of endpoints clipped at max range; the map computes this as `getWindow().guaranteedRange()` and warns at start). Endpoints and ray voxels outside the resident chunks are dropped and counted (`getCounters()`).
 - On the TartanGround ground-robot runs, neighbourhood with radius 2 kept 125 chunks loaded, but scans never reached the top and bottom layers (50 of the 125 chunks; checked on every 10th scan of all five routes). Planar with `z_min=1, z_max=1` would keep 75 chunks with the same coverage.

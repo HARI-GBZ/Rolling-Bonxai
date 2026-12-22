@@ -2,6 +2,10 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
 #include <random>
 #include <set>
 #include <tuple>
@@ -250,3 +254,51 @@ TEST(Rays, RayModeNamesAreChecked)
     EXPECT_THROW(rayModeFromName(typo), std::invalid_argument) << typo;
   }
 }
+
+// Why the reach rule has "+ 1": mathematically floor(a) - floor(b) <= ceil(r / res) when a - b <= r / res, but a
+// max-range endpoint is clipped in floating point (source + d * (max_range / |d|)), and with the source just below a
+// voxel boundary it lands one voxel further. The rule keeps that voxel inside the window.
+TEST(Window, ClippedEndpointCanNeedTheExtraVoxel)
+{
+  ChunkGeometry g(0.1, 5.0);
+  const double range = 9.0;
+  const int32_t need = int32_t(std::ceil(range / g.resolution()));
+  std::mt19937 rng(1);
+  std::uniform_real_distribution<double> u(-50.0, 50.0);
+  int32_t worst = 0;
+  for (int i = 0; i < 200000; ++i) {
+    const double b = std::floor(u(rng) / g.resolution()) * g.resolution();
+    const double s = std::nextafter(b, -1e300);                                    // just below a boundary
+    const double d = 30.0;                                                         // a point beyond max range
+    const double e = s + d * (range / std::sqrt(d * d));
+    worst = std::max(worst, std::abs(g.voxelOf(e, 0, 0).x - g.voxelOf(s, 0, 0).x));
+  }
+  EXPECT_EQ(worst, need + 1);
+}
+
+#ifdef SHIPPED_PARAMS
+// The configuration we ship must satisfy the reach rule (else the node warns at every start and drops rays).
+TEST(Window, ShippedParametersCoverTheRange)
+{
+  std::ifstream in(SHIPPED_PARAMS);
+  ASSERT_TRUE(in.good()) << SHIPPED_PARAMS;
+  std::map<std::string, std::string> v;
+  for (std::string line; std::getline(in, line);) {
+    line = line.substr(0, line.find('#'));
+    const auto colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    std::string key = line.substr(0, colon), val = line.substr(colon + 1);
+    key.erase(0, key.find_first_not_of(' '));
+    std::istringstream(val) >> val;
+    if (!val.empty()) v[key] = val;
+  }
+  for (const char* k : {"resolution", "max_range", "chunk_size", "hysteresis_ratio", "radius"}) {
+    ASSERT_TRUE(v.count(k)) << k;
+  }
+  ChunkGeometry g(std::stod(v["resolution"]), std::stod(v["chunk_size"]));
+  const int32_t r = std::stoi(v["radius"]);
+  const Window w(g, WindowShape{r, r, r, r}, std::stod(v["hysteresis_ratio"]));
+  EXPECT_TRUE(w.coversRange(std::stod(v["max_range"])))
+      << "covers " << w.guaranteedRange() << " m, max_range " << v["max_range"] << " m";
+}
+#endif
