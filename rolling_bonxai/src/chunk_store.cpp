@@ -36,8 +36,14 @@ ChunkStore::ChunkStore(const std::string& folder, const ChunkGeometry& geo, Chun
 
 ChunkStore::~ChunkStore()
 {
-  if (cfg_.enable_io && !flush()) {
-    logger_->log_error("[RollingBonxai]: some chunks could not be saved at shutdown; their data is lost");
+  try {
+    if (cfg_.enable_io && !flush()) {
+      logger_->log_error("[RollingBonxai]: some chunks could not be saved at shutdown; their data is lost");
+    }
+  } catch (const std::exception& e) {  // a destructor must not throw; the threads below still have to be joined
+    logger_->log_error(std::string("[RollingBonxai]: saving at shutdown failed: ") + e.what());
+  } catch (...) {
+    logger_->log_error("[RollingBonxai]: saving at shutdown failed");
   }
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -54,17 +60,19 @@ size_t ChunkStore::count(State st) const
 
 void ChunkStore::submit(Job job)
 {
-  ++in_flight_;
+  // counted only once queued: if queuing throws, nothing waits for a result that will never come
   if (threads_.empty()) {
     Result r = run(job);
     job.grid.reset();
     std::lock_guard<std::mutex> lock(mutex_);
     results_.push_back(std::move(r));
+    ++in_flight_;
     return;
   }
   {
     std::lock_guard<std::mutex> lock(mutex_);
     jobs_.push_back(std::move(job));
+    ++in_flight_;
   }
   job_cv_.notify_one();
 }
@@ -84,6 +92,10 @@ ChunkStore::Result ChunkStore::run(const Job& job) const
   } catch (const std::exception& e) {  // bad_alloc and the like: report, never kill the worker
     r.ok = false;
     r.error = e.what();
+    r.load.status = LoadStatus::IoError;
+  } catch (...) {
+    r.ok = false;
+    r.error = "unknown exception";
     r.load.status = LoadStatus::IoError;
   }
   return r;

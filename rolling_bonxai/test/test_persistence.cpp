@@ -1,6 +1,7 @@
 // Chunk files and the chunk lifecycle: atomic replacement, rejection of damaged files, fault injection on every
 // file operation, load-after-save ordering under churn, data kept when saves fail.
 #include <gtest/gtest.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -608,4 +609,48 @@ TEST(ChunkStore, FailingDiskIsReportedNotHammered)
     ++checked;
   }
   EXPECT_GT(checked, 500u);
+}
+
+// Anything thrown inside an I/O job (here a fault hook that throws a non-std exception) becomes a failed save: it
+// must not escape flush() and leave a job counted in flight, which made the destructor's flush wait forever, and
+// the destructor must not throw. Run in a child process so that a hang or a crash fails the test.
+TEST(ChunkStore, ThrowingIoJobNeitherHangsNorThrowsAtShutdown)
+{
+  for (size_t threads : {0u, 1u}) {
+    SCOPED_TRACE(threads);
+    TmpDir dir("throwjob");
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      ::alarm(20);  // a hang ends the child with SIGALRM
+      ChunkGeometry g(0.1, 2.0);
+      int throws = 1;
+      std::map<std::tuple<int, int, int>, int32_t> expected;
+      bool ok = false;
+      {
+        ChunkStore store(dir.path, g, storeCfg(threads, [&](const char* op) {
+          if (std::string(op) == "write" && throws-- > 0) throw 42;
+          return false;
+        }), std::make_shared<NullLogger>());
+        Window w(g, WindowShape{0, 0, 0, 0}, 0.0);
+        w.update(Key{0, 0, 0});
+        store.waitForWindow(w, std::chrono::seconds(5));
+        stamp(store, g, expected, 1);
+        try {
+          ok = store.flush();
+        } catch (...) {
+          ok = false;
+        }
+        stamp(store, g, expected, 2);  // dirty again: the destructor has to save it
+      }
+      ::_exit(ok ? 0 : 3);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    EXPECT_TRUE(WIFEXITED(status)) << "child killed by signal " << (WIFSIGNALED(status) ? WTERMSIG(status) : 0)
+                                   << " (14 = hung, 6 = exception out of the destructor)";
+    if (WIFEXITED(status)) {
+      EXPECT_EQ(WEXITSTATUS(status), 0) << "flush() threw or failed after the job threw once";
+    }
+  }
 }
