@@ -211,6 +211,24 @@ TEST(OccupancyMapTest, ConstructionFromGrid) {
   EXPECT_GT(map.getActiveCellCount(), 0);
 }
 
+// A map built from a saved grid starts its update counter again; the ids stored in the cells must not make one of
+// the next scans skip a cell (every scan below must add exactly one hit).
+TEST(OccupancyMapTest, ConstructionFromGridUpdatesEveryScan) {
+  Bonxai::Occupancy::OccupancyOptions opts;
+  const Eigen::Vector3d origin(0.05, 0.05, 0.05);
+  const std::vector<Eigen::Vector3d> points{Eigen::Vector3d(1.05, 0.05, 0.05)};
+  Bonxai::OccupancyMap saved(0.1, opts);
+  saved.insertPointCloud(points, origin, 10.0);
+  const Bonxai::CoordT coord = saved.getGrid().posToCoord(points[0]);
+  Bonxai::OccupancyMap loaded(opts, std::move(saved.getGrid()));
+  for (int scan = 0; scan < 3; ++scan) {
+    const int32_t before = loaded.getGrid().createConstAccessor().value(coord)->probability_log;
+    loaded.insertPointCloud(points, origin, 10.0);
+    const int32_t after = loaded.getGrid().createConstAccessor().value(coord)->probability_log;
+    EXPECT_EQ(after - before, opts.prob_hit_log) << "scan " << scan << " after loading skipped the cell";
+  }
+}
+
 TEST(OccupancyMapTest, MoveConstruction) {
   Bonxai::OccupancyMap map1(0.1);
   map1.addHitPoint(Eigen::Vector3d(0.5, 0.5, 0.5));

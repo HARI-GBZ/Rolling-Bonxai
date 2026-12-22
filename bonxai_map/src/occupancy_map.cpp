@@ -67,6 +67,8 @@ OccupancyMap::OccupancyMap(const Occupancy::OccupancyOptions& options,
     : grid_(std::move(grid)),
       options_(options)
 {
+    // the stored ids belong to the old map's counter; this one starts again, so mark every cell "never updated"
+    grid_.forEachCell([](Occupancy::CellOcc& cell, const CoordT&) { cell.update_id = 4; });
     hit_coords_.reserve(1024);
     miss_coords_.reserve(4096);
 }
