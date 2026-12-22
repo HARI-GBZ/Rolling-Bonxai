@@ -52,6 +52,23 @@ std::string errnoText(const char* what)
   return std::string(what) + ": " + std::strerror(errno);
 }
 
+/// False if the chunk file's header is intact (magic, header CRC) and names another format, byte order, voxel size or
+/// chunk size. A file too damaged to tell is not counted: its load quarantines it.
+bool sameMap(const std::string& p, const ChunkGeometry& geo)
+{
+  std::string h(kHeaderSize, '\0');
+  std::ifstream in(p, std::ios::binary);
+  if (!in.read(&h[0], std::streamsize(kHeaderSize)) || std::memcmp(h.data(), kMagic, sizeof(kMagic)) != 0) return true;
+  size_t at = kHeaderSize - 4;
+  if (get<uint32_t>(h, at) != crc32(h.data(), kHeaderSize - 4)) return true;
+  at = sizeof(kMagic);
+  const auto version = get<uint32_t>(h, at);
+  const auto endian = get<uint32_t>(h, at);
+  const auto voxel = get<double>(h, at);
+  const auto dim = get<int32_t>(h, at);
+  return version == kVersion && endian == kEndianMark && voxel == geo.resolution() && dim == geo.dim();
+}
+
 /// write(2) until done; the fault hook makes it stop half way and fail.
 bool writeAll(int fd, const std::string& data, bool inject_fault)
 {
@@ -168,16 +185,21 @@ std::string ChunkFiles::open()
   // A folder of the old engine (<coord>/<coord>.chunk, no MAP_INFO) is refused before anything is written into it:
   // this version cannot read it, and taking it over would hide the old map without a word.
   if (fs::is_directory(folder_) && !fs::exists(fs::path(folder_) / "MAP_INFO")) {
-    for (const auto& e : fs::directory_iterator(folder_)) {
-      bool old = e.path().extension() == ".chunk";
-      if (!old && e.is_directory()) {
-        for (const auto& f : fs::directory_iterator(e.path())) old = old || f.path().extension() == ".chunk";
+    try {
+      for (const auto& e : fs::directory_iterator(folder_)) {
+        bool old = e.path().extension() == ".chunk";
+        if (!old && e.is_directory()) {
+          for (const auto& f : fs::directory_iterator(e.path())) old = old || f.path().extension() == ".chunk";
+        }
+        if (old) {
+          throw std::runtime_error("chunk folder " + folder_ + " holds a map in the old format (" +
+                                   e.path().filename().string() + ": <coord>/<coord>.chunk files) that this version "
+                                   "cannot read; nothing was changed. Use another folder, or move the old map away.");
+        }
       }
-      if (old) {
-        throw std::runtime_error("chunk folder " + folder_ + " holds a map in the old format (" +
-                                 e.path().filename().string() + ": <coord>/<coord>.chunk files) that this version "
-                                 "cannot read; nothing was changed. Use another folder, or move the old map away.");
-      }
+    } catch (const fs::filesystem_error& e) {
+      throw std::runtime_error("chunk folder " + folder_ + " could not be checked for a map in the old format: " +
+                               e.what() + ". Make it readable, or use another folder.");
     }
   }
   fs::create_directories(folder_);
@@ -219,7 +241,14 @@ std::string ChunkFiles::open()
       }
       return warning;
     }
-    // torn by a crash: rewrite it; every chunk file still checks its own voxel and chunk size on load
+    // torn by a crash: rewrite it, unless a chunk file shows that the folder belongs to another map
+    for (const auto& e : fs::directory_iterator(folder_)) {
+      if (e.path().extension() == kSuffix && !sameMap(e.path().string(), geo_)) {
+        throw std::runtime_error("chunk folder " + folder_ + " has a damaged MAP_INFO and holds another map (" +
+                                 e.path().filename().string() + " has another format, voxel size or chunk size); "
+                                 "MAP_INFO was not rewritten. Use another folder, or move the old map away.");
+      }
+    }
     warning = "chunk folder " + folder_ + ": MAP_INFO was empty or incomplete (a crash while it was written?); rewritten";
   }
   std::string error;

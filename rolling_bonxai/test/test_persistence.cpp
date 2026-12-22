@@ -201,6 +201,31 @@ TEST(ChunkFile, TornMapInfoIsRewritten)
   }
 }
 
+// A torn MAP_INFO says nothing about whose folder it is. If the chunk files show another map (another voxel size,
+// chunk size or format), the folder is refused like any folder of another map, and MAP_INFO is not rewritten.
+TEST(ChunkFile, TornMapInfoOfAnotherMapIsRefused)
+{
+  ChunkGeometry g(0.1, 5.0), other(0.2, 5.0);
+  const ChunkCoord c(0, 0, 0);
+  TmpDir dir("torn_other");
+  {
+    ChunkFiles files(dir.path, other);
+    files.open();
+    ASSERT_TRUE(files.save(c, *randomGrid(other, c, 100, 1)));
+  }
+  writeFile(dir.path + "/MAP_INFO", "rolling_bonxai chunk folder\nformat 1\nvoxel_si");
+  const std::string chunk = readFile(ChunkFiles(dir.path, other).path(c));
+  ChunkFiles files(dir.path, g);
+  try {
+    files.open();
+    ADD_FAILURE() << "a torn MAP_INFO was rewritten over a folder of another map";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("another map"), std::string::npos) << e.what();
+  }
+  EXPECT_EQ(readFile(dir.path + "/MAP_INFO"), "rolling_bonxai chunk folder\nformat 1\nvoxel_si");
+  EXPECT_EQ(readFile(ChunkFiles(dir.path, other).path(c)), chunk);
+}
+
 TEST(ChunkFile, MapInfoIsComparedByValue)
 {
   ChunkGeometry g(0.1, 5.0);
@@ -238,6 +263,27 @@ TEST(ChunkFile, OldFormatFolderIsRefused)
   fs::create_directories(dir.path + "/notes");
   ChunkFiles(dir.path, g).open();
   EXPECT_NO_THROW(ChunkFiles(dir.path, g).open());
+}
+
+// The old-format scan looks into subfolders. One it cannot read gives an error that names the folder and the
+// check, not a bare filesystem_error.
+TEST(ChunkFile, UnreadableSubfolderGivesAClearError)
+{
+  if (::geteuid() == 0) GTEST_SKIP() << "root reads any folder";
+  ChunkGeometry g(0.1, 5.0);
+  TmpDir dir("unreadable_sub");
+  fs::create_directories(dir.path + "/locked");
+  fs::permissions(dir.path + "/locked", fs::perms::none);
+  ChunkFiles files(dir.path, g);
+  try {
+    files.open();
+    ADD_FAILURE() << "a folder that could not be checked was taken over";
+  } catch (const fs::filesystem_error& e) {
+    ADD_FAILURE() << "raw filesystem_error: " << e.what();
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string(e.what()).find("old format"), std::string::npos) << e.what();
+  }
+  fs::permissions(dir.path + "/locked", fs::perms::owner_all);
 }
 
 // Two maps on one folder would overwrite each other's chunks, and the second one's start would delete the first

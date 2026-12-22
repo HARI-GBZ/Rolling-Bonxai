@@ -51,8 +51,9 @@ write is done). The destructor saves everything.
 **Chunk files (`chunk_file.hpp`).** `<folder>/c_<x>_<y>_<z>.rbc`: a header (magic, version, voxel size, chunk size, key,
 cell count, CRCs) and the sorted cells. Written to a temp file, fsynced, renamed, folder fsynced. Damaged files are moved
 aside as `.corrupt`, and a file larger than any chunk is quarantined without reading it. `MAP_INFO` (written the same
-way, compared field by field, rewritten if a crash left it empty) refuses a folder of another voxel or chunk size. A
-folder of the old engine (`<coord>/<coord>.chunk`) is refused untouched. `flock` on `<folder>/LOCK` keeps a second map
+way, compared field by field, rewritten if a crash left it empty, unless a chunk file there shows another map) refuses
+a folder of another voxel or chunk size. A folder of the old engine (`<coord>/<coord>.chunk`) is refused untouched, as
+is one whose subfolders cannot be read to check for it. `flock` on `<folder>/LOCK` keeps a second map
 out of a folder that is in use.
 
 **`RollingOccupancyMap`** ties these together: each `insertPointCloud()` moves the window, reconciles the store (or waits
