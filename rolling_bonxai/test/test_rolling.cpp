@@ -5,6 +5,7 @@
 // determinism across I/O thread counts (map and file bytes), and the no-drop guarantee of the window.
 #include <gtest/gtest.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #include "bonxai_map/occupancy_map.hpp"
 #include "rolling_bonxai/rolling_occupancy_map.hpp"
@@ -555,4 +557,88 @@ TEST(Rolling, FailingSavesAreVisibleAndNotRetriedEveryScan)
   failing = false;
   EXPECT_TRUE(m.flush());
   EXPECT_EQ(m.getPendingSaveCount(), 0u);
+}
+
+namespace
+{
+/// Maps for 0.6 s with flush_interval `interval_ms`, then dies without saving (as on SIGKILL or a power cut; the
+/// process had already handed its writes to the kernel). Returns what the map held, and what a restart finds.
+std::pair<Cells, Cells> crashAfterMapping(int interval_ms)
+{
+  TmpDir dir("crash");
+  const std::string held = dir.path + ".held";
+  const Vec o(0.3, -0.2, 0.1);
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    ::alarm(30);
+    auto p = params(dir.path);
+    p.flush_interval = std::chrono::milliseconds(interval_ms);
+    auto* m = new RollingOccupancyMap(p, std::make_shared<NullLogger>());  // never destroyed: no final save
+    Scene sc;
+    for (int i = 0; i < 6; ++i) {
+      m->insertPointCloud(sc.scan(o, 1000), o, Vec(0, 0, 0), 9.0);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    for (int i = 0; i < 5; ++i) {  // scans with no points: the periodic save still runs (a few chunks per scan)
+      m->insertPointCloud(std::vector<Vec>{}, o, Vec(0, 0, 0), 9.0);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the writes reach the kernel
+    std::ofstream out(held);
+    m->forEachCell([&](const Key& k, int32_t v) { out << k.x << ' ' << k.y << ' ' << k.z << ' ' << v << '\n'; });
+    out.close();
+    ::_exit(0);
+  }
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  Cells before, after;
+  std::ifstream in(held);
+  for (int x, y, z, v; in >> x >> y >> z >> v;) before[{x, y, z}] = v;
+  fs::remove(held);
+  {
+    RollingOccupancyMap again(params(dir.path), std::make_shared<NullLogger>());
+    EXPECT_TRUE(again.waitForWindow(o, std::chrono::seconds(30)));
+    after = cellsOf(again);
+  }
+  return {before, after};
+}
+}  // namespace
+
+// Periodic flush: with flush_interval set, a crash loses at most the last interval of mapping. Without it (the old
+// behaviour, and still the library default) everything since the chunks were loaded is lost.
+TEST(Rolling, PeriodicFlushBoundsWhatACrashLoses)
+{
+  const auto [held, found] = crashAfterMapping(200);
+  EXPECT_GT(held.size(), 1000u);
+  EXPECT_EQ(compare(held, found).total(), 0u) << "the restart did not find the map held when the process died";
+  const auto [held0, found0] = crashAfterMapping(0);
+  EXPECT_GT(held0.size(), 1000u);
+  EXPECT_EQ(found0.size(), 0u) << "control: without periodic flush a crash loses everything";
+}
+
+// Periodic saves run beside eviction, reload and the final saves: with a save after nearly every scan, the whole
+// map must still equal the reference (a periodic write never lands after a newer save, nor a load before it).
+TEST(Rolling, PeriodicFlushKeepsTheMapExact)
+{
+  TmpDir dir("diffflush");
+  auto log = std::make_shared<NullLogger>();
+  auto p = params(dir.path, 3, RayMode::Exact);
+  p.flush_interval = std::chrono::milliseconds(1);
+  RollingOccupancyMap m(p, log);
+  Reference ref{RayMode::Exact, 0.1, options(), {}};
+  Scene sc;
+  for (int i = 0; i < 120; ++i) {
+    const double s = i < 60 ? i : 120 - i;
+    const Vec o(0.3 + 0.6 * s, -0.2 + 0.05 * s, 0.1 + 0.03 * s);
+    const auto pts = sc.scan(o, 1000);
+    m.insertPointCloud(pts, o, Vec(0, 0, 0), 9.0);
+    ref.insert(pts, o, 9.0);
+  }
+  const uint64_t periodic = m.getStoreCounters().periodic_saves;
+  const Cells all = everything(m, dir.path);
+  std::cout << "[ info ] " << periodic << " periodic saves, " << all.size() << " voxels" << std::endl;
+  EXPECT_GT(periodic, 100u);
+  EXPECT_EQ(compare(all, ref.cells).total(), 0u);
 }

@@ -60,6 +60,8 @@ public:
 
   /// Thread-safe for different chunks; the caller never saves and loads one chunk at the same time.
   bool save(const ChunkCoord& c, const Grid& grid, std::string* error = nullptr) const;
+  /// save() of bytes made by encode() earlier (the grid may have changed since).
+  bool write(const ChunkCoord& c, const std::string& encoded, std::string* error = nullptr) const;
   LoadResult load(const ChunkCoord& c) const;
 
   /// Encoding used by save() (exposed for tests).

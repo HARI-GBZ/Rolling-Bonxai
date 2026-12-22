@@ -46,6 +46,7 @@ rolling_bonxai_server_node:
         num_save_threads: 1 #int (load and save threads form one pool)
       ray_mode: "exact" # "exact" (every crossed voxel) or "approximate" (Bresenham, the original walk)
       wait_for_window: false # true: block each scan until the window is loaded (deterministic, can stall)
+      flush_interval_sec: 60.0 # changed chunks are saved in the background this often: a crash loses at most ~this much; 0 = save only on eviction and shutdown
 
     server:
       cleanup_interval_sec: 120.0

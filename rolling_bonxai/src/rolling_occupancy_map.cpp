@@ -138,6 +138,11 @@ void RollingOccupancyMap::insertScan(const std::vector<Vector3D>& points, const 
   } else {
     store_->reconcile(window_);
   }
+  if (params_.flush_interval.count() > 0) {
+    // a few chunks per scan: the encoding runs on this thread, so a large window is spread over several scans
+    constexpr size_t kPeriodicSavesPerScan = 4;
+    store_->saveOlderThan(params_.flush_interval, kPeriodicSavesPerScan);
+  }
   if (!points.empty()) integrate(points, source, max_range);
 }
 

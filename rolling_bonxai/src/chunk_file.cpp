@@ -272,7 +272,12 @@ std::string ChunkFiles::encode(const ChunkCoord& c, const Grid& grid) const
 
 bool ChunkFiles::save(const ChunkCoord& c, const Grid& grid, std::string* error) const
 {
-  return writeAtomic(folder_, path(c), encode(c, grid), [this](const char* op) { return fail(op); }, error);
+  return write(c, encode(c, grid), error);
+}
+
+bool ChunkFiles::write(const ChunkCoord& c, const std::string& encoded, std::string* error) const
+{
+  return writeAtomic(folder_, path(c), encoded, [this](const char* op) { return fail(op); }, error);
 }
 
 LoadResult ChunkFiles::load(const ChunkCoord& c) const

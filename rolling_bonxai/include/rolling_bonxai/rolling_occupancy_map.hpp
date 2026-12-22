@@ -11,7 +11,8 @@
 //  - Window: moves one axis at a time with hysteresis; if guaranteedRange() >= max range, every endpoint and ray
 //    voxel within range is inside the window (no silent drops once its chunks are resident).
 //  - Persistence: a chunk is never loaded before its last save finished; files are replaced atomically and checked
-//    (length, CRC) on load; the destructor saves everything.
+//    (length, CRC) on load; the destructor saves everything; with flush_interval, changed chunks are also saved
+//    in the background, so a crash loses at most about one interval.
 //  - Determinism: the map is a function of the input and of which chunks were resident at each scan. With
 //    wait_for_window = true the latter is fixed too, so the result does not depend on thread timing.
 
@@ -89,6 +90,10 @@ public:
     /// true: before each scan, wait until every chunk of the window is resident (deterministic, may block)
     bool wait_for_window{false};
     std::chrono::milliseconds window_wait_timeout{10000};
+    /// > 0: a chunk changed since its last save is written again in the background once that save is this old, so a
+    /// crash loses at most about this much mapping. 0 (default): chunks are written only when they leave the window,
+    /// by flush() and by the destructor. Cost: each changed chunk is rewritten once per interval.
+    std::chrono::milliseconds flush_interval{0};
     TestHooks testing;
   };
 

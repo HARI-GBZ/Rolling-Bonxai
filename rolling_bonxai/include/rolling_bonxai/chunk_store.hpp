@@ -17,6 +17,11 @@
 // While saves fail nothing is dropped, so that cap cannot hold: the store logs an error when it is exceeded and
 // pendingSaveCount() shows how many chunks are waiting.
 //
+// Periodic save (saveOlderThan): a dirty Resident chunk is encoded on the calling thread and the bytes are written by
+// an I/O thread while the chunk stays Resident (and clean, unless the map changes it again). Until that write has
+// finished the chunk is neither saved again nor evicted, so no write can land after a newer one and no load can
+// read the file before it.
+//
 // A load is only issued for an absent chunk, and a chunk becomes absent only after its save has finished, so a
 // load can never read a file older than the chunk's last save. While Saving, the grid is shared read-only with the
 // writer and the map does not touch it (resident() returns nullptr), so no lock protects the cells.
@@ -56,6 +61,7 @@ struct ChunkStoreCounters
   uint64_t load_io_errors{0};
   uint64_t quarantined{0};
   uint64_t incompatible{0};
+  uint64_t periodic_saves{0};  ///< saves started by saveOlderThan() (also counted in saves when they succeed)
 };
 
 class ChunkStore
@@ -66,6 +72,7 @@ public:
     std::shared_ptr<Grid> grid;
     Grid::Accessor acc;
     bool dirty{false};
+    std::chrono::steady_clock::time_point written{std::chrono::steady_clock::now()};  ///< loaded or last saved
     explicit Resident(std::shared_ptr<Grid> g) : grid(std::move(g)), acc(grid->createAccessor()) {}
   };
 
@@ -95,6 +102,10 @@ public:
   /// reconcile() until every chunk of the window is resident or Failed (a failed load is not waited for; it is
   /// retried later), or the timeout passes. False on timeout.
   bool waitForWindow(const Window& window, std::chrono::milliseconds timeout);
+
+  /// Starts a background save of up to `max_chunks` dirty resident chunks last written (or loaded) at least `age`
+  /// ago. Does not wait; the chunks stay resident. Returns the number of saves started.
+  size_t saveOlderThan(std::chrono::steady_clock::duration age, size_t max_chunks);
 
   /// Writes every dirty resident chunk (they stay resident) and waits for all I/O in flight.
   /// Returns false if a save failed (the data stays in memory and dirty).
@@ -132,6 +143,7 @@ private:
     bool retry_save{false};
     int load_failures{0};  // consecutive failed loads (Loading/Failed)
     int save_failures{0};  // consecutive failed saves
+    bool writing{false};   // Resident: a periodic save is in flight
     std::chrono::steady_clock::time_point retry_at{};  // Failed, or Saving with retry_save: next attempt
     std::unique_ptr<Resident> chunk;  // set while Resident or Saving
   };
@@ -140,10 +152,12 @@ private:
     bool save{false};
     ChunkCoord key;
     std::shared_ptr<const Grid> grid;  // save only
+    std::string encoded;               // periodic save: the bytes to write (grid unset)
   };
   struct Result
   {
     bool save{false};
+    bool periodic{false};
     ChunkCoord key;
     bool ok{false};
     LoadResult load;
@@ -157,6 +171,8 @@ private:
   void applyResults(bool wait_for_one);
   void apply(Result& r);
   void startSave(const ChunkCoord& c, Slot& s);
+  void saveFailed(const ChunkCoord& c, Slot& s, const std::string& error);
+  void saveSucceeded(Slot& s);
 
   ChunkGeometry geo_;
   ChunkStoreConfig cfg_;

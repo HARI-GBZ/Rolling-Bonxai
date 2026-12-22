@@ -81,9 +81,12 @@ ChunkStore::Result ChunkStore::run(const Job& job) const
 {
   Result r;
   r.save = job.save;
+  r.periodic = job.save && !job.grid;
   r.key = job.key;
   try {
-    if (job.save) {
+    if (r.periodic) {
+      r.ok = files_.write(job.key, job.encoded, &r.error);
+    } else if (job.save) {
       r.ok = files_.save(job.key, *job.grid, &r.error);
     } else {
       r.load = files_.load(job.key);
@@ -114,6 +117,7 @@ void ChunkStore::worker()
     }
     Result r = run(job);
     job.grid.reset();  // the map may reuse the grid as soon as it sees the result
+    job.encoded = std::string();
     {
       std::lock_guard<std::mutex> lock(mutex_);
       results_.push_back(std::move(r));
@@ -143,29 +147,33 @@ void ChunkStore::apply(Result& r)
     throw std::logic_error("ChunkStore: result for an unknown chunk " + name(r.key));
   }
   Slot& s = it->second;
+  if (r.periodic) {
+    if (s.state != State::Resident || !s.writing) {
+      throw std::logic_error("ChunkStore: periodic save result for a chunk that is not being written");
+    }
+    s.writing = false;
+    if (r.ok) {
+      saveSucceeded(s);
+    } else {
+      saveFailed(r.key, s, r.error);
+      s.chunk->dirty = true;  // saved again later (periodically, when it leaves the window, or by flush)
+    }
+    return;
+  }
   if (r.save) {
     if (s.state != State::Saving) throw std::logic_error("ChunkStore: save result for a chunk that is not saving");
     if (r.ok) {
-      ++counters_.saves;
-      if (s.save_failures > 0) {
-        s.save_failures = 0;
-        if (--failing_saves_ == 0) logger_->log_info("[RollingBonxai]: saving works again; every failed chunk is written");
-      }
+      saveSucceeded(s);
       if (s.wanted) {
         s.state = State::Resident;
         s.chunk->dirty = false;
+        s.chunk->written = std::chrono::steady_clock::now();
       } else {
         slots_.erase(it);
       }
       return;
     }
-    ++counters_.save_failures;
-    // a failing disk fails every chunk: report the change from working to failing once, each chunk only at debug
-    if (s.save_failures++ == 0 && failing_saves_++ == 0) {
-      logger_->log_error("[RollingBonxai]: saving chunk " + name(r.key) + " failed: " + r.error +
-                         "; unsaved chunks stay in memory and are retried with a growing delay");
-    }
-    logger_->log_debug("[RollingBonxai]: saving chunk " + name(r.key) + " failed: " + r.error);
+    saveFailed(r.key, s, r.error);
     if (s.wanted) {
       s.state = State::Resident;
       s.chunk->dirty = true;
@@ -217,11 +225,52 @@ void ChunkStore::apply(Result& r)
   s.chunk = std::make_unique<Resident>(std::shared_ptr<Grid>(std::move(r.load.grid)));
 }
 
+void ChunkStore::saveSucceeded(Slot& s)
+{
+  ++counters_.saves;
+  if (s.save_failures > 0) {
+    s.save_failures = 0;
+    if (--failing_saves_ == 0) logger_->log_info("[RollingBonxai]: saving works again; every failed chunk is written");
+  }
+}
+
+void ChunkStore::saveFailed(const ChunkCoord& c, Slot& s, const std::string& error)
+{
+  ++counters_.save_failures;
+  // a failing disk fails every chunk: report the change from working to failing once, each chunk only at debug
+  if (s.save_failures++ == 0 && failing_saves_++ == 0) {
+    logger_->log_error("[RollingBonxai]: saving chunk " + name(c) + " failed: " + error +
+                       "; unsaved chunks stay in memory and are retried with a growing delay");
+  }
+  logger_->log_debug("[RollingBonxai]: saving chunk " + name(c) + " failed: " + error);
+}
+
+size_t ChunkStore::saveOlderThan(std::chrono::steady_clock::duration age, size_t max_chunks)
+{
+  if (!cfg_.enable_io) return 0;
+  const auto now = std::chrono::steady_clock::now();
+  size_t started = 0;
+  for (auto& [c, s] : slots_) {
+    if (started >= max_chunks) break;
+    if (s.state != State::Resident || !s.wanted || s.writing || !s.chunk->dirty || now - s.chunk->written < age) {
+      continue;
+    }
+    Job job{true, c, nullptr, files_.encode(c, *s.chunk->grid)};  // encoded here: the map goes on changing the grid
+    s.writing = true;
+    s.chunk->dirty = false;
+    s.chunk->written = now;
+    submit(std::move(job));
+    ++counters_.periodic_saves;
+    ++started;
+  }
+  return started;
+}
+
 void ChunkStore::startSave(const ChunkCoord& c, Slot& s)
 {
   s.state = State::Saving;
   s.retry_save = false;
-  submit(Job{true, c, s.chunk->grid});
+  submit(Job{true, c, s.chunk->grid, {}});
 }
 
 void ChunkStore::reconcile(const Window& window)
@@ -239,9 +288,9 @@ void ChunkStore::reconcile(const Window& window)
       }
       if (now >= s.retry_at) {
         s.state = State::Loading;
-        submit(Job{false, it->first, nullptr});
+        submit(Job{false, it->first, nullptr, {}});
       }
-    } else if (!s.wanted && s.state == State::Resident) {
+    } else if (!s.wanted && s.state == State::Resident && !s.writing) {  // writing: evicted once it is written
       if (s.chunk->dirty && cfg_.enable_io) {
         startSave(it->first, s);
       } else {
@@ -283,7 +332,7 @@ void ChunkStore::reconcile(const Window& window)
       return;
     }
     s.state = State::Loading;
-    submit(Job{false, c, nullptr});
+    submit(Job{false, c, nullptr, {}});
   });
 
   // memory bound: chunks waiting to be written are not resident but still in memory
@@ -327,7 +376,7 @@ bool ChunkStore::flush()
   for (int attempt = 0; attempt < 3; ++attempt) {
     applyResults(false);
     for (auto& [c, s] : slots_) {
-      if ((s.state == State::Resident && s.chunk->dirty) || (s.state == State::Saving && s.retry_save)) {
+      if ((s.state == State::Resident && s.chunk->dirty && !s.writing) || (s.state == State::Saving && s.retry_save)) {
         startSave(c, s);
       }
     }
