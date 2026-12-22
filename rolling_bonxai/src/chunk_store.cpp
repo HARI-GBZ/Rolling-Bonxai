@@ -135,6 +135,10 @@ void ChunkStore::apply(Result& r)
     if (s.state != State::Saving) throw std::logic_error("ChunkStore: save result for a chunk that is not saving");
     if (r.ok) {
       ++counters_.saves;
+      if (s.save_failures > 0) {
+        s.save_failures = 0;
+        if (--failing_saves_ == 0) logger_->log_info("[RollingBonxai]: saving works again; every failed chunk is written");
+      }
       if (s.wanted) {
         s.state = State::Resident;
         s.chunk->dirty = false;
@@ -144,13 +148,18 @@ void ChunkStore::apply(Result& r)
       return;
     }
     ++counters_.save_failures;
-    logger_->log_error("[RollingBonxai]: saving chunk " + name(r.key) + " failed: " + r.error +
-                       (s.wanted ? "; it stays in memory" : "; kept in memory, will retry"));
+    // a failing disk fails every chunk: report the change from working to failing once, each chunk only at debug
+    if (s.save_failures++ == 0 && failing_saves_++ == 0) {
+      logger_->log_error("[RollingBonxai]: saving chunk " + name(r.key) + " failed: " + r.error +
+                         "; unsaved chunks stay in memory and are retried with a growing delay");
+    }
+    logger_->log_debug("[RollingBonxai]: saving chunk " + name(r.key) + " failed: " + r.error);
     if (s.wanted) {
       s.state = State::Resident;
       s.chunk->dirty = true;
     } else {
       s.retry_save = true;
+      s.retry_at = std::chrono::steady_clock::now() + retryDelay(cfg_.retry_backoff, s.save_failures);
     }
     return;
   }
@@ -228,7 +237,12 @@ void ChunkStore::reconcile(const Window& window)
         continue;
       }
     } else if (s.state == State::Saving && s.retry_save) {
-      startSave(it->first, s);
+      if (s.wanted) {  // back in the window before the retry: resident again, still dirty
+        s.state = State::Resident;
+        s.retry_save = false;
+      } else if (now >= s.retry_at) {
+        startSave(it->first, s);
+      }
     }
     ++it;
   }
@@ -264,6 +278,14 @@ void ChunkStore::reconcile(const Window& window)
   const size_t cap = cfg_.max_pending_saves ? cfg_.max_pending_saves : std::max<size_t>(1, window.chunkCount());
   while (cfg_.enable_io && !threads_.empty() && savingCount() > cap && in_flight_ > 0) applyResults(true);
   applyResults(false);
+  const size_t pending = savingCount();
+  if (pending > cap && !over_cap_) {
+    logger_->log_error("[RollingBonxai]: " + std::to_string(pending) + " chunks wait to be saved (cap " +
+                       std::to_string(cap) + "): saves are failing, so memory grows until they succeed");
+  } else if (pending <= cap && over_cap_) {
+    logger_->log_info("[RollingBonxai]: chunks waiting to be saved are back under the cap");
+  }
+  over_cap_ = pending > cap;
 }
 
 bool ChunkStore::waitForWindow(const Window& window, std::chrono::milliseconds timeout)

@@ -180,6 +180,9 @@ public:
   [[nodiscard]] uint64_t getDroppedPointCount() const noexcept { return counters_.dropped_endpoints; }
   [[nodiscard]] const RollingCounters& getCounters() const noexcept { return counters_; }
   [[nodiscard]] const ChunkStoreCounters& getStoreCounters() const noexcept { return store_->counters(); }
+  /// Chunks that left the window and are not on disk yet. Grows without bound only while saves fail (the map keeps
+  /// the data rather than drop it); watch it to detect a failing disk.
+  [[nodiscard]] size_t getPendingSaveCount() const { return store_->pendingSaveCount(); }
   [[nodiscard]] const AllParameters& getParams() const noexcept { return params_; }
 
 private:

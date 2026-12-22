@@ -11,6 +11,12 @@
 //                 v         | retry due (delay doubles per failure, up to 60 s)
 //               Failed -----+    unwanted: drop. The file is never touched; scans skip the chunk meanwhile.
 //
+// A failed save keeps the chunk in memory (Saving, not in flight) and is retried after the same growing delay, or
+// at once by flush(); if the window wants the chunk back first, it becomes Resident again (still dirty).
+// Memory: resident chunks <= the window; chunks waiting to be saved <= max_pending_saves while the disk works.
+// While saves fail nothing is dropped, so that cap cannot hold: the store logs an error when it is exceeded and
+// pendingSaveCount() shows how many chunks are waiting.
+//
 // A load is only issued for an absent chunk, and a chunk becomes absent only after its save has finished, so a
 // load can never read a file older than the chunk's last save. While Saving, the grid is shared read-only with the
 // writer and the map does not touch it (resident() returns nullptr), so no lock protects the cells.
@@ -38,7 +44,7 @@ struct ChunkStoreConfig
   size_t io_threads{2};      ///< 0: every load and save runs inline on the calling thread
   size_t max_pending_saves{0};  ///< saves in flight before reconcile() waits; 0 = the window's chunk count
   FaultHook fault;           ///< test hook, see chunk_file.hpp
-  /// delay before the first retry of a failed load; it doubles with each further failure, up to 60 s
+  /// delay before the first retry of a failed load or save; it doubles with each further failure, up to 60 s
   std::chrono::milliseconds retry_backoff{1000};
 };
 
@@ -113,6 +119,8 @@ public:
   size_t loadingCount() const { return count(State::Loading); }
   size_t savingCount() const { return count(State::Saving); }
   size_t failedCount() const { return count(State::Failed); }
+  /// chunks that left the window and are not on disk yet (being written, or waiting to retry a failed save)
+  size_t pendingSaveCount() const { return savingCount(); }
   const ChunkStoreCounters& counters() const { return counters_; }
 
 private:
@@ -123,7 +131,8 @@ private:
     bool wanted{true};
     bool retry_save{false};
     int load_failures{0};  // consecutive failed loads (Loading/Failed)
-    std::chrono::steady_clock::time_point retry_at{};  // Failed: next load attempt
+    int save_failures{0};  // consecutive failed saves
+    std::chrono::steady_clock::time_point retry_at{};  // Failed, or Saving with retry_save: next attempt
     std::unique_ptr<Resident> chunk;  // set while Resident or Saving
   };
   struct Job
@@ -156,6 +165,8 @@ private:
   std::unordered_map<ChunkCoord, Slot, ChunkCoordHash> slots_;
   ChunkStoreCounters counters_;
   size_t in_flight_{0};
+  size_t failing_saves_{0};  // chunks whose last save failed (reported when this leaves or returns to 0)
+  bool over_cap_{false};
 
   std::mutex mutex_;
   std::condition_variable job_cv_, result_cv_;

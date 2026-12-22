@@ -563,3 +563,49 @@ TEST(ChunkStore, PermanentLoadFailureIsBackedOff)
     EXPECT_EQ(store.resident(c)->grid->activeCellsCount(), randomGrid(g, c, 500, 3)->activeCellsCount());
   }
 }
+
+// A disk that keeps failing: every save fails while the drive goes on. The unsaved chunks are kept (no data loss),
+// each is retried after a delay instead of on every reconcile, the failure is reported once (and the cap overrun
+// once), the number of chunks waiting is visible, and everything is written once the disk works again.
+TEST(ChunkStore, FailingDiskIsReportedNotHammered)
+{
+  TmpDir dir("savebackoff");
+  ChunkGeometry g(0.1, 1.0);
+  auto log = std::make_shared<CountLogger>();
+  std::atomic<bool> failing{true};
+  std::map<std::tuple<int, int, int>, int32_t> expected;
+  {
+    ChunkStoreConfig cfg = storeCfg(2, [&](const char* op) { return failing && std::string(op) == "write"; });
+    cfg.max_pending_saves = 30;
+    ChunkStore store(dir.path, g, cfg, log);
+    Window w(g, WindowShape{1, 1, 1, 1}, 0.0);
+    size_t evicted = 0;
+    for (int step = 0; step < 60; ++step) {
+      w.update(Key{step * g.dim(), 0, 0});  // one step per chunk: 9 dirty chunks leave each time
+      ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(10)));
+      stamp(store, g, expected, step);
+      evicted += step > 0 ? 9 : 0;
+    }
+    for (int i = 0; i < 50; ++i) store.reconcile(w);
+    std::cout << "[ info ] " << store.counters().save_failures << " failed saves for " << evicted
+              << " evicted chunks; " << store.savingCount() << " waiting; errors logged " << log->errors << std::endl;
+    EXPECT_LE(store.counters().save_failures, evicted + 2 * cfg.io_threads) << "failed saves retried every reconcile";
+    EXPECT_EQ(store.savingCount(), evicted) << "every unsaved chunk is still held";
+    EXPECT_EQ(log->errors.load(), 2) << "one report for the failing disk, one for the memory cap";
+    failing = false;
+    EXPECT_TRUE(store.flush());
+    EXPECT_EQ(store.savingCount(), 0u);
+  }
+  ChunkFiles files(dir.path, g);
+  size_t checked = 0;
+  for (auto& [k, v] : expected) {
+    const ChunkCoord c(std::get<0>(k), std::get<1>(k), std::get<2>(k));
+    auto r = files.load(c);
+    ASSERT_EQ(r.status, LoadStatus::Loaded);
+    const Cell* cell = r.grid->createConstAccessor().value(g.chunkOrigin(c));
+    ASSERT_NE(cell, nullptr);
+    EXPECT_EQ(cell->log_odds, v);
+    ++checked;
+  }
+  EXPECT_GT(checked, 500u);
+}

@@ -530,3 +530,29 @@ TEST(Rolling, UnreadableChunkDoesNotStallScans)
   }
   ::chmod(f.c_str(), 0644);
 }
+
+// The reviewer's scenario: every save fails while driving 200 m. Failed saves are retried after a delay, not on
+// every scan, the map says how many chunks wait to be saved, and all of them are written once saving works.
+TEST(Rolling, FailingSavesAreVisibleAndNotRetriedEveryScan)
+{
+  TmpDir dir("enospc");
+  auto log = std::make_shared<CountLogger>();
+  auto p = params(dir.path, 1);
+  p.map_params.sensor_max_range = 3.0;
+  bool failing = true;
+  p.testing.io_fault = [&](const char* op) { return failing && std::string(op) == "write"; };
+  RollingOccupancyMap m(p, log);
+  for (int i = 0; i < 200; ++i) {
+    const Vec o(0.3 + 1.0 * i, 0.2, 0.2);
+    m.insertPointCloud(std::vector<Vec>{o + Vec(1, 0, 0), o + Vec(0, 1, 0)}, o, Vec(0, 0, 0), 3.0);
+  }
+  const size_t pending = m.getPendingSaveCount();
+  std::cout << "[ info ] " << pending << " chunks wait to be saved, " << m.getStoreCounters().save_failures
+            << " failed saves, " << log->errors << " errors logged" << std::endl;
+  EXPECT_GE(pending, 30u);  // a 200 m drive leaves ~40 chunks of 5 m behind
+  EXPECT_LE(m.getStoreCounters().save_failures, pending + 4) << "failed saves were retried on every scan";
+  EXPECT_LE(log->errors, 2);
+  failing = false;
+  EXPECT_TRUE(m.flush());
+  EXPECT_EQ(m.getPendingSaveCount(), 0u);
+}
