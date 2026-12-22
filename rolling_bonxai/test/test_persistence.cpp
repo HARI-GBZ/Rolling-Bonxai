@@ -654,3 +654,55 @@ TEST(ChunkStore, ThrowingIoJobNeitherHangsNorThrowsAtShutdown)
     }
   }
 }
+
+// A periodic write is held inside its I/O thread while the chunk changes again and leaves the window. The eviction
+// save must wait for that write: the file ends with the newest value, never with the older bytes landing last.
+TEST(ChunkStore, EvictionWaitsForPeriodicWrite)
+{
+  for (int run = 0; run < 3; ++run) {
+    SCOPED_TRACE(run);
+    TmpDir dir("periodic_race");
+    ChunkGeometry g(0.1, 2.0);
+    std::atomic<bool> armed{false}, holding{false}, release{false};
+    auto cfg = storeCfg(2, [&](const char* op) {
+      if (std::string(op) == "open" && armed.exchange(false)) {
+        holding = true;
+        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      return false;
+    });
+    const ChunkCoord c(0, 0, 0);
+    {
+      ChunkStore store(dir.path, g, cfg, std::make_shared<NullLogger>());
+      Window w(g, WindowShape{0, 0, 0, 0}, 0.0);
+      w.update(Key{0, 0, 0});
+      ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(5)));
+      auto set = [&](int32_t v) {
+        auto* r = store.resident(c);
+        ASSERT_NE(r, nullptr);
+        Cell cell;
+        cell.log_odds = v;
+        r->acc.setValue(Key{1, 1, 1}, cell);
+        r->dirty = true;
+      };
+      set(111);
+      armed = true;
+      ASSERT_EQ(store.saveOlderThan(std::chrono::milliseconds(0), 1), 1u);
+      while (!holding) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      set(222);                            // newer than the bytes being written
+      w.update(Key{100 * g.dim(), 0, 0});  // the chunk leaves the window
+      store.reconcile(w);
+      release = true;
+      ASSERT_TRUE(store.waitForWindow(w, std::chrono::seconds(5)));
+      for (int i = 0; i < 50 && store.savingCount() + (store.resident(c) ? 1 : 0) > 0; ++i) {
+        store.reconcile(w);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+    auto r = ChunkFiles(dir.path, g).load(c);
+    ASSERT_EQ(r.status, LoadStatus::Loaded);
+    const Cell* cell = r.grid->createConstAccessor().value(Key{1, 1, 1});
+    ASSERT_NE(cell, nullptr);
+    EXPECT_EQ(cell->log_odds, 222) << "an older write landed last";
+  }
+}
