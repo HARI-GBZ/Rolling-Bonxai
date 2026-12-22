@@ -19,7 +19,8 @@ ChunkStore::ChunkStore(const std::string& folder, const ChunkGeometry& geo, Chun
     : geo_(geo), cfg_(std::move(cfg)), logger_(std::move(logger)), files_(folder, geo, cfg_.fault)
 {
   if (cfg_.enable_io) {
-    files_.open();
+    const std::string warning = files_.open();
+    if (!warning.empty()) logger_->log_warn("[RollingBonxai]: " + warning);
     for (size_t i = 0; i < cfg_.io_threads; ++i) threads_.emplace_back([this] { worker(); });
   }
 }

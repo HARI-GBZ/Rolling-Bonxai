@@ -80,6 +80,60 @@ bool syncDirectory(const std::string& dir)
   return ok;
 }
 
+/// write <final>.tmp.<pid>.<n>  ->  fsync(file)  ->  rename over <final>  ->  fsync(directory).
+/// `fail(op)` is the fault hook. On failure the temp file is removed and the previous <final> is untouched, except
+/// after a failed directory sync: then the new file is in place and only its durability is unknown.
+bool writeAtomic(const std::string& dir, const std::string& final_path, const std::string& data,
+                 const std::function<bool(const char*)>& fail, std::string* error)
+{
+  static std::atomic<uint64_t> counter{0};
+  const std::string tmp = final_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(counter++);
+
+  auto failWith = [&](const std::string& what, int fd) {
+    if (error) *error = what;
+    if (fd >= 0) ::close(fd);
+    ::unlink(tmp.c_str());
+    return false;
+  };
+
+  if (fail("open")) { errno = EIO; return failWith(errnoText("open"), -1); }
+  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  if (fd < 0) return failWith(errnoText("open"), -1);
+  if (!writeAll(fd, data, fail("write"))) return failWith(errnoText("write"), fd);
+  if (fail("fsync")) { errno = EIO; return failWith(errnoText("fsync"), fd); }
+  if (::fsync(fd) != 0) return failWith(errnoText("fsync"), fd);
+  if (::close(fd) != 0) return failWith(errnoText("close"), -1);
+  if (fail("rename")) { errno = EIO; return failWith(errnoText("rename"), -1); }
+  if (::rename(tmp.c_str(), final_path.c_str()) != 0) return failWith(errnoText("rename"), -1);
+  if (fail("dirsync") ? (errno = EIO, true) : !syncDirectory(dir)) {
+    if (error) *error = errnoText("fsync(directory)");
+    return false;
+  }
+  return true;
+}
+
+/// MAP_INFO fields; false if the text is empty or cut short (a crash of a writer that did not sync).
+struct MapInfo
+{
+  long format{-1};
+  double voxel_size{0.0};
+  long chunk_dim{-1};
+};
+bool parseMapInfo(const std::string& text, MapInfo& info)
+{
+  std::istringstream in(text);
+  bool f = false, v = false, d = false;
+  for (std::string line; std::getline(in, line);) {
+    std::istringstream l(line);
+    std::string key;
+    l >> key;
+    if (key == "format") f = bool(l >> info.format);
+    else if (key == "voxel_size") v = bool(l >> info.voxel_size);
+    else if (key == "chunk_dim") d = bool(l >> info.chunk_dim);
+  }
+  return f && v && d;
+}
+
 }  // namespace
 
 uint32_t crc32(const void* data, size_t size, uint32_t crc)
@@ -103,7 +157,7 @@ ChunkFiles::ChunkFiles(std::string folder, const ChunkGeometry& geo, FaultHook f
     : folder_(std::move(folder)), geo_(geo), fault_(std::move(fault))
 {}
 
-void ChunkFiles::open()
+std::string ChunkFiles::open()
 {
   fs::create_directories(folder_);
   for (const auto& entry : fs::directory_iterator(folder_)) {
@@ -117,25 +171,28 @@ void ChunkFiles::open()
   info.precision(17);
   info << "rolling_bonxai chunk folder\nformat " << kVersion << "\nvoxel_size " << geo_.resolution()
        << "\nchunk_dim " << geo_.dim() << "\n";
-  const fs::path info_path = fs::path(folder_) / "MAP_INFO";
+  const std::string info_path = (fs::path(folder_) / "MAP_INFO").string();
+  std::string warning;
   if (fs::exists(info_path)) {
     std::ifstream in(info_path);
     std::stringstream have;
     have << in.rdbuf();
-    if (have.str() != info.str()) {
-      throw std::runtime_error("chunk folder " + folder_ + " holds another map:\n" + have.str() +
-                               "this map is:\n" + info.str());
+    MapInfo m;
+    if (parseMapInfo(have.str(), m)) {
+      if (m.format != long(kVersion) || m.voxel_size != geo_.resolution() || m.chunk_dim != long(geo_.dim())) {
+        throw std::runtime_error("chunk folder " + folder_ + " holds another map:\n" + have.str() +
+                                 "this map is:\n" + info.str());
+      }
+      return warning;
     }
-    return;
+    // torn by a crash: rewrite it; every chunk file still checks its own voxel and chunk size on load
+    warning = "chunk folder " + folder_ + ": MAP_INFO was empty or incomplete (a crash while it was written?); rewritten";
   }
-  const std::string tmp = info_path.string() + ".tmp.0";
-  {
-    std::ofstream out(tmp, std::ios::trunc);
-    out << info.str();
-    if (!out.flush()) throw std::runtime_error("cannot write " + tmp);
+  std::string error;
+  if (!writeAtomic(folder_, info_path, info.str(), [](const char*) { return false; }, &error)) {
+    throw std::runtime_error("cannot write " + info_path + ": " + error);
   }
-  fs::rename(tmp, info_path);
-  syncDirectory(folder_);
+  return warning;
 }
 
 std::string ChunkFiles::path(const ChunkCoord& c) const
@@ -181,33 +238,7 @@ std::string ChunkFiles::encode(const ChunkCoord& c, const Grid& grid) const
 
 bool ChunkFiles::save(const ChunkCoord& c, const Grid& grid, std::string* error) const
 {
-  static std::atomic<uint64_t> counter{0};
-  const std::string data = encode(c, grid);
-  const std::string final_path = path(c);
-  const std::string tmp = final_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(counter++);
-
-  auto failWith = [&](const std::string& what, int fd) {
-    if (error) *error = what;
-    if (fd >= 0) ::close(fd);
-    ::unlink(tmp.c_str());
-    return false;
-  };
-
-  if (fail("open")) { errno = EIO; return failWith(errnoText("open"), -1); }
-  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-  if (fd < 0) return failWith(errnoText("open"), -1);
-  if (!writeAll(fd, data, fail("write"))) return failWith(errnoText("write"), fd);
-  if (fail("fsync")) { errno = EIO; return failWith(errnoText("fsync"), fd); }
-  if (::fsync(fd) != 0) return failWith(errnoText("fsync"), fd);
-  if (::close(fd) != 0) return failWith(errnoText("close"), -1);
-  if (fail("rename")) { errno = EIO; return failWith(errnoText("rename"), -1); }
-  if (::rename(tmp.c_str(), final_path.c_str()) != 0) return failWith(errnoText("rename"), -1);
-  // the new name is in place; only its durability across a power loss depends on the directory sync
-  if (fail("dirsync") ? (errno = EIO, true) : !syncDirectory(folder_)) {
-    if (error) *error = errnoText("fsync(directory)");
-    return false;
-  }
-  return true;
+  return writeAtomic(folder_, path(c), encode(c, grid), [this](const char* op) { return fail(op); }, error);
 }
 
 LoadResult ChunkFiles::load(const ChunkCoord& c) const

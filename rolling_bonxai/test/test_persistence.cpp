@@ -158,6 +158,47 @@ TEST(ChunkFile, OtherMapParametersAreIncompatibleNotCorrupt)
   EXPECT_TRUE(fs::exists(ChunkFiles(dir.path, g).path(ChunkCoord(0, 0, 0)))) << "an incompatible file is not moved";
 }
 
+// MAP_INFO written by a process that lost power before its data reached the disk can be empty or cut short. It must
+// not lock the folder for good: a torn MAP_INFO is rewritten (each chunk file still checks its own voxel and chunk
+// size). The fields are compared as values, not as bytes.
+TEST(ChunkFile, TornMapInfoIsRewritten)
+{
+  ChunkGeometry g(0.1, 5.0);
+  const ChunkCoord c(0, 0, 0);
+  for (const std::string torn : {"", "rolling_bonxai chunk folder\nformat 1\nvoxel_si"}) {
+    for (bool with_chunk : {false, true}) {
+      TmpDir dir("torn");
+      if (with_chunk) {
+        ChunkFiles files(dir.path, g);
+        files.open();
+        ASSERT_TRUE(files.save(c, *randomGrid(g, c, 100, 1)));
+      }
+      fs::create_directories(dir.path);
+      writeFile(dir.path + "/MAP_INFO", torn);
+      ChunkFiles files(dir.path, g);
+      std::string warning;
+      EXPECT_NO_THROW(warning = files.open()) << "torn MAP_INFO '" << torn << "', chunk " << with_chunk;
+      EXPECT_FALSE(warning.empty()) << "a rewritten MAP_INFO is reported";
+      ChunkFiles again(dir.path, g);
+      EXPECT_EQ(again.open(), "") << "MAP_INFO was not rewritten";
+      if (with_chunk) {
+        EXPECT_EQ(again.load(c).status, LoadStatus::Loaded);
+      }
+    }
+  }
+}
+
+TEST(ChunkFile, MapInfoIsComparedByValue)
+{
+  ChunkGeometry g(0.1, 5.0);
+  TmpDir dir("info_values");
+  fs::create_directories(dir.path);
+  writeFile(dir.path + "/MAP_INFO", "rolling_bonxai chunk folder\nformat 1\nvoxel_size 0.1\nchunk_dim 50\n\n");
+  EXPECT_NO_THROW(ChunkFiles(dir.path, g).open());
+  writeFile(dir.path + "/MAP_INFO", "rolling_bonxai chunk folder\nformat 1\nvoxel_size 0.1\nchunk_dim 40\n");
+  EXPECT_THROW(ChunkFiles(dir.path, g).open(), std::runtime_error);
+}
+
 // Fault injection: whichever step of a save fails, the previous file is still there, complete, and loads with the
 // previous content; no temp file is left behind.
 TEST(ChunkFile, FailedSaveLeavesThePreviousFile)
