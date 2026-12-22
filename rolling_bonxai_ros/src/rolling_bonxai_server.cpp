@@ -107,8 +107,7 @@ void RollingBonxaiServer::loadParameters()
 
   // "exact": every voxel a ray crosses (default); "approximate": the original Bresenham walk
   rolling_params_.ray_mode =
-    declare_parameter<std::string>("rolling.ray_mode", "exact") == "approximate" ?
-    RollingBonxai::RayMode::Approximate : RollingBonxai::RayMode::Exact;
+    RollingBonxai::rayModeFromName(declare_parameter<std::string>("rolling.ray_mode", "exact"));
 
   rolling_params_.wait_for_window = declare_parameter<bool>("rolling.wait_for_window", false);
 }

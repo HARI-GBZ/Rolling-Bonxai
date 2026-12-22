@@ -241,3 +241,12 @@ TEST(Window, SlowAxisDoesNotHoldBackFastAxis)
   EXPECT_EQ(w.reference().x, 1);
   EXPECT_EQ(w.reference().z, 0);
 }
+
+TEST(Rays, RayModeNamesAreChecked)
+{
+  EXPECT_EQ(rayModeFromName("exact"), RayMode::Exact);
+  EXPECT_EQ(rayModeFromName("approximate"), RayMode::Approximate);
+  for (const char* typo : {"exakt", "Exact", "approx", ""}) {
+    EXPECT_THROW(rayModeFromName(typo), std::invalid_argument) << typo;
+  }
+}

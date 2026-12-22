@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 #include "rolling_bonxai/voxel_key.hpp"
 
@@ -18,6 +20,14 @@ enum class RayMode : uint8_t
   Exact,        ///< Amanatides & Woo: every voxel the segment crosses (default)
   Approximate,  ///< integer Bresenham, as the original Bonxai OccupancyMap: faster, skips part of the crossed voxels
 };
+
+/// "exact" or "approximate"; anything else throws std::invalid_argument (a typo must not pick a mode silently).
+inline RayMode rayModeFromName(const std::string& name)
+{
+  if (name == "exact") return RayMode::Exact;
+  if (name == "approximate") return RayMode::Approximate;
+  throw std::invalid_argument("ray_mode '" + name + "' is not supported; use 'exact' or 'approximate'");
+}
 
 /// Integer Bresenham from key `from` to key `to` (the original Bonxai RayIterator, with the error doubled by a
 /// multiplication instead of a left shift of a possibly negative int).
