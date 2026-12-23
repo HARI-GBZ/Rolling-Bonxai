@@ -561,6 +561,30 @@ TEST(Rolling, FailingSavesAreVisibleAndNotRetriedEveryScan)
   EXPECT_EQ(m.getPendingSaveCount(), 0u);
 }
 
+// Once scans stop, failed saves are still retried by serviceChunks() (the server calls it from a timer).
+TEST(Rolling, FailedSavesAreRetriedWithoutScans)
+{
+  TmpDir dir("retry_idle");
+  auto p = params(dir.path, 1);
+  p.map_params.sensor_max_range = 3.0;
+  bool failing = true;
+  p.testing.io_fault = [&](const char* op) { return failing && std::string(op) == "write"; };
+  RollingOccupancyMap m(p, std::make_shared<NullLogger>());
+  m.serviceChunks();  // before any scan: nothing to do, must not throw
+  for (int i = 0; i < 50; ++i) {
+    const Vec o(0.3 + 1.0 * i, 0.2, 0.2);
+    m.insertPointCloud(std::vector<Vec>{o + Vec(1, 0, 0)}, o, Vec(0, 0, 0), 3.0);
+  }
+  ASSERT_GT(m.getPendingSaveCount(), 0u);
+  failing = false;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (m.getPendingSaveCount() > 0 && std::chrono::steady_clock::now() < until) {
+    m.serviceChunks();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  EXPECT_EQ(m.getPendingSaveCount(), 0u);
+}
+
 namespace
 {
 /// Maps for 0.6 s with flush_interval `interval_ms`, then dies without saving (as on SIGKILL or a power cut; the

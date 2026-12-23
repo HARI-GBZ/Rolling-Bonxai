@@ -124,6 +124,9 @@ public:
 
   /// Writes every dirty chunk to disk now (they stay resident). False if a save failed.
   bool flush();
+  /// Retries due loads and saves and runs the periodic save without a scan. Call it from the mapping thread
+  /// (e.g. a timer on the same executor) so chunks that failed to save are written once scans stop.
+  void serviceChunks();
   /// Moves the window to `position` and waits until all of its chunks are resident.
   bool waitForWindow(const Vector3D& position, std::chrono::milliseconds timeout);
   /// True when no load or save is in flight.
@@ -205,6 +208,7 @@ private:
     }
   }
   const Cell* cellAt(const CoordT& k) const;
+  void periodicSave();
   void integrate(const std::vector<Vector3D>& points, const Vector3D& source, double max_range);
 
   AllParameters params_;

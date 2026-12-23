@@ -105,6 +105,22 @@ bool RollingOccupancyMap::flush()
   return store_->flush();
 }
 
+void RollingOccupancyMap::periodicSave()
+{
+  if (params_.flush_interval.count() > 0) {
+    // a few chunks per call: the encoding runs on this thread, so a large window is spread over several calls
+    constexpr size_t kPeriodicSavesPerCall = 4;
+    store_->saveOlderThan(params_.flush_interval, kPeriodicSavesPerCall);
+  }
+}
+
+void RollingOccupancyMap::serviceChunks()
+{
+  if (counters_.scans == counters_.skipped_scans) return;  // no usable scan yet: the window was never placed
+  store_->reconcile(window_);
+  periodicSave();
+}
+
 bool RollingOccupancyMap::waitForWindow(const Vector3D& position, std::chrono::milliseconds timeout)
 {
   if (!position.allFinite() || !geo_.isRepresentable(position.x(), position.y(), position.z())) return false;
@@ -138,11 +154,7 @@ void RollingOccupancyMap::insertScan(const std::vector<Vector3D>& points, const 
   } else {
     store_->reconcile(window_);
   }
-  if (params_.flush_interval.count() > 0) {
-    // a few chunks per scan: the encoding runs on this thread, so a large window is spread over several scans
-    constexpr size_t kPeriodicSavesPerScan = 4;
-    store_->saveOlderThan(params_.flush_interval, kPeriodicSavesPerScan);
-  }
+  periodicSave();
   if (!points.empty()) integrate(points, source, max_range);
 }
 

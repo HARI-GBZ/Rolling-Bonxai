@@ -152,6 +152,7 @@ private:
   rclcpp::Publisher<rolling_bonxai_msgs::msg::ChunkStats>::SharedPtr chunk_stats_pub_;
   rclcpp::Publisher<rolling_bonxai_msgs::msg::QuickOccupancyStats>::SharedPtr quick_occ_stats_pub_;
   rclcpp::TimerBase::SharedPtr stats_timer_;
+  rclcpp::TimerBase::SharedPtr chunk_service_timer_;
 
   // Services
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr clean_memory_srv_;

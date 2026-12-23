@@ -183,6 +183,10 @@ void RollingBonxaiServer::initStatsPublishers()
 
   stats_timer_ =
     create_wall_timer(period, std::bind(&RollingBonxaiServer::publishStats, this));
+
+  // same callback group as the cloud callback, so it never runs beside a scan; retries failed saves once scans stop
+  chunk_service_timer_ =
+    create_wall_timer(std::chrono::seconds(1), [this]() {occupancy_map_->serviceChunks();});
 }
 
 void RollingBonxaiServer::initChunkVisualization()
