@@ -160,6 +160,11 @@ if(BUILD_TESTING)
   set(ament_cmake_copyright_FOUND TRUE)
   set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
+
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(test_chunk_stats_save_failures test/test_chunk_stats_save_failures.py
+    ENV RB_SERVER_EXE=$<TARGET_FILE:rolling_bonxai_server_node>
+    TIMEOUT 120)
 endif()
 
 ament_package()
