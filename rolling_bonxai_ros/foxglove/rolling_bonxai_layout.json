@@ -301,6 +301,55 @@
       "showPlotValuesInLegend": true,
       "isSynced": true,
       "sidebarDimension": 240
+    },
+    "Plot!storage": {
+      "title": "Chunk storage (failures since start; pending = not saved yet)",
+      "paths": [
+        {
+          "value": "/rolling_bonxai/chunk_stats.pending_save_count",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "pending saves"
+        },
+        {
+          "value": "/rolling_bonxai/chunk_stats.failed_chunk_count",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "failed loads (now)"
+        },
+        {
+          "value": "/rolling_bonxai/chunk_stats.save_failures",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "save failures"
+        },
+        {
+          "value": "/rolling_bonxai/chunk_stats.load_io_errors",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "load I/O errors"
+        },
+        {
+          "value": "/rolling_bonxai/chunk_stats.quarantined",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "quarantined"
+        },
+        {
+          "value": "/rolling_bonxai/chunk_stats.incompatible",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "incompatible"
+        }
+      ],
+      "xAxisVal": "timestamp",
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "sidebarDimension": 240
     }
   },
   "globalVariables": {},
@@ -333,7 +382,12 @@
         },
         "second": {
           "direction": "row",
-          "first": "Plot!chunks",
+          "first": {
+            "direction": "column",
+            "first": "Plot!chunks",
+            "second": "Plot!storage",
+            "splitPercentage": 50
+          },
           "second": {
             "direction": "row",
             "first": "Plot!points",
