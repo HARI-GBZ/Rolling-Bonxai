@@ -12,7 +12,9 @@ Writes <experiments_dir>/results/<batch>/:
 import argparse
 import csv
 import math
+import struct
 from pathlib import Path
+from types import SimpleNamespace
 
 import rosbag2_py
 from rclpy.serialization import deserialize_message
@@ -26,7 +28,11 @@ FIELDS = {
         '/rolling_bonxai/quick_occupancy_stats': [
             'point_clouds_processed', 'total_memory_mib', 'grid_memory_mib', 'buffer_memory_mib',
             'total_active_cells', 'total_insertions', 'hit_points_added', 'miss_points_added'],
-        '/rolling_bonxai/chunk_stats': ['active_chunk_count', 'dirty_chunk_count', 'clean_chunk_count'],
+        '/rolling_bonxai/chunk_stats': [
+            'active_chunk_count', 'dirty_chunk_count', 'clean_chunk_count',
+            # storage health, added with the rewrite; empty in the CSV for bags recorded before it
+            'pending_save_count', 'failed_chunk_count', 'save_failures', 'load_io_errors', 'quarantined',
+            'incompatible'],
     },
     'bonxai': {
         '/bonxai/occupancy_stats': [
@@ -45,7 +51,22 @@ def read_bag(uri, topics):
     reader.set_filter(rosbag2_py.StorageFilter(topics=list(topics)))
     while reader.has_next():
         topic, data, _ = reader.read_next()
-        yield topic, deserialize_message(data, types[topic])
+        try:
+            yield topic, deserialize_message(data, types[topic])
+        except Exception:
+            if topic != '/rolling_bonxai/chunk_stats':
+                raise
+            yield topic, old_chunk_stats(data)
+
+
+def old_chunk_stats(data):
+    """ChunkStats as recorded before the storage-health fields: header + 3 counts (little-endian CDR)."""
+    sec, nanosec, n = struct.unpack_from('<iII', data, 4)
+    off = 4 + 12 + n
+    off += -(off - 4) % 4  # CDR aligns relative to the end of the 4-byte encapsulation header
+    active, dirty, clean = struct.unpack_from('<III', data, off)
+    return SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=sec, nanosec=nanosec)),
+                           active_chunk_count=active, dirty_chunk_count=dirty, clean_chunk_count=clean)
 
 
 def trajectory(dataset_bag):
@@ -73,7 +94,7 @@ def extract_run(mapper, stats_bag, start, distance):
     rows = {}
     for topic, msg in read_bag(stats_bag, FIELDS[mapper]):
         row = rows.setdefault(stamp_s(msg), {})
-        row.update({f: getattr(msg, f) for f in FIELDS[mapper][topic]})
+        row.update({f: getattr(msg, f) for f in FIELDS[mapper][topic] if hasattr(msg, f)})
     out = []
     for stamp in sorted(rows):
         row = rows[stamp]
